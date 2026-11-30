@@ -1,9 +1,76 @@
 # mcp-scanner
 
-A security scanner for Model Context Protocol servers. It scans live servers,
-source trees, and packages, and reports both findings and coverage gaps.
-`SAFE` requires every required analyzer to finish without a reported coverage
-gap:
+[![Release](https://img.shields.io/github/v/release/devlab-group/mcp-scanner)](https://github.com/devlab-group/mcp-scanner/releases)
+[![License](https://img.shields.io/github/license/devlab-group/mcp-scanner)](LICENSE)
+
+**A security scanner for Model Context Protocol (MCP) servers, by DevLab.** It
+shows what an attacker could do through a server's tools, and it reports what
+it could not check, so `SAFE` means the analysis actually ran.
+
+What it scans:
+
+- a source tree in Go, Python, JavaScript, TypeScript, Java or Rust
+- a published npm or PyPI package, without running its install scripts
+- a live server, remote or stdio
+
+What it finds:
+
+- command and argument injection, path traversal and SSRF reachable from tool
+  inputs
+- servers that answer anyone on the network or any web page
+- poisoned tool descriptions and hidden instructions
+- vulnerable dependencies
+
+```sh
+go install github.com/devlab-group/mcp-scanner/cmd/mcp-scanner@latest
+mcp-scanner source ./my-mcp-server
+mcp-scanner package npm:@example/mcp-server@1.0.0
+```
+
+This repository is the open-source Community edition. DevLab's audits run on a
+private Audit edition that gets new detection first. See [Editions](#editions).
+
+## Found with mcp-scanner
+
+We scan a public catalog of more than 4,000 open-source MCP servers
+([mcp.devlab.group](https://mcp.devlab.group/servers)). Before we report a
+finding, a person confirms it in the code. We report vulnerabilities to
+maintainers privately first and publish the details 90 days later
+([disclosure policy](https://mcp.devlab.group/disclosure)).
+
+These maintainers fixed what we reported and credited the report in public.
+Thank you to all of them.
+
+| Project | Issue | Fixed in | Public credit |
+|---|---|---|---|
+| [drawio-mcp-server](https://github.com/lgazo/drawio-mcp-server) | HTTP mode let any web page call the tools; an export could write to any path | [v2.5.0](https://github.com/lgazo/drawio-mcp-server/releases/tag/v2.5.0) | [GHSA-jvqm-g5ch-jh76](https://github.com/lgazo/drawio-mcp-server/security/advisories/GHSA-jvqm-g5ch-jh76) |
+| [eda-agent](https://github.com/salitronic/eda-agent) | SPICE `.control` blocks could run shell commands and write files | [v0.8.2](https://github.com/salitronic/eda-agent/releases/tag/v0.8.2) | [release notes](https://github.com/salitronic/eda-agent/releases/tag/v0.8.2) |
+| [mcp-discord](https://github.com/barryyip0625/mcp-discord) | HTTP mode listened on every interface with no token | [v1.5.3](https://github.com/barryyip0625/mcp-discord/releases/tag/v1.5.3) | [GHSA-4c5x-38cw-mrcx](https://github.com/barryyip0625/mcp-discord/security/advisories/GHSA-4c5x-38cw-mrcx) |
+| [pyATS_MCP](https://github.com/automateyournetwork/pyATS_MCP) | the network-device server listened on every interface with no authentication | [PR #22](https://github.com/automateyournetwork/pyATS_MCP/pull/22) | [README](https://github.com/automateyournetwork/pyATS_MCP/blob/main/README.md#security) |
+| [mcs-mcp](https://github.com/bbak/mcs-mcp) | a project key with `../` could delete or overwrite files outside the cache | [v0.22.1](https://github.com/bbak/mcs-mcp/releases/tag/v0.22.1) | [GHSA-jwc6-74g5-g2vg](https://github.com/bbak/mcs-mcp/security/advisories/GHSA-jwc6-74g5-g2vg) |
+| [org-mcp](https://github.com/andyreagan/org-mcp) | file tools read and wrote outside the notes folder | [v0.3.4](https://pypi.org/project/org-mcp/0.3.4/) | [GHSA-p3p8-6cqq-h766](https://github.com/andyreagan/org-mcp/security/advisories/GHSA-p3p8-6cqq-h766) |
+
+drawio-mcp-server also runs mcp-scanner in
+[its CI](https://github.com/lgazo/drawio-mcp-server/blob/main/.github/workflows/server-ci.yml).
+
+## Editions
+
+| | Community | Audit |
+|---|---|---|
+| Source | open, Apache-2.0, this repository | private |
+| Detection | every analyzer documented in this repository | the same, plus detection work not released yet |
+| Made for | scanning your own servers, gating CI | DevLab security audits |
+| Availability | `go install` or [GitHub releases](https://github.com/devlab-group/mcp-scanner/releases) | not distributed; DevLab runs it in its [audits](https://mcp.devlab.group/pricing) |
+
+Community is the full scanner described in this README. No part of it is
+disabled, time-limited or tied to a DevLab account. New detection work is used
+in DevLab's audits first and released here later, so a Community release
+trails the private edition by at least one release.
+
+## How results work
+
+Every scan ends with a status and a verdict. `SAFE` requires every required
+analyzer to finish without a reported coverage gap:
 
 ```
 COMPLETED + SAFE      required analysis ran, nothing blocking
