@@ -1,11 +1,12 @@
-# mcp-scanner
+# DevLab MCP Scanner
 
 [![Release](https://img.shields.io/github/v/release/devlab-group/mcp-scanner)](https://github.com/devlab-group/mcp-scanner/releases)
 [![License](https://img.shields.io/github/license/devlab-group/mcp-scanner)](LICENSE)
 
-**A security scanner for Model Context Protocol (MCP) servers, by DevLab.** It
-shows what an attacker could do through a server's tools, and it reports what
-it could not check, so `SAFE` means the analysis actually ran.
+**DevLab MCP Scanner** (`mcp-scanner`) is a security scanner for Model Context
+Protocol (MCP) servers. It shows what an attacker could do through a server's
+tools, and it reports what it could not check, so `SAFE` means the analysis
+actually ran.
 
 What it scans:
 
@@ -30,7 +31,7 @@ mcp-scanner package npm:@example/mcp-server@1.0.0
 This repository is the open-source Community edition. DevLab's audits run on a
 private Audit edition that gets new detection first. See [Editions](#editions).
 
-## Found with mcp-scanner
+## Found with DevLab MCP Scanner
 
 We scan a public catalog of more than 4,000 open-source MCP servers
 ([mcp.devlab.group](https://mcp.devlab.group/servers)). Before we report a
