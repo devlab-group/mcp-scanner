@@ -1,0 +1,19 @@
+# DevLab MCP Scanner (`mcp-scanner`)
+
+> Open-source security scanner for Model Context Protocol (MCP) servers in Go, Python, JavaScript, TypeScript, Java, and Rust. Scans source trees, published npm/PyPI packages, and live stdio/remote MCP servers for command injection, SSRF, path traversal, unauthenticated HTTP exposure, poisoned tool descriptions, and vulnerable dependencies.
+
+## Core Documentation
+- Public MCP Security Catalog: https://mcp.devlab.group/servers
+- Disclosure Policy: https://mcp.devlab.group/disclosure
+- GitHub Repository: https://github.com/devlab-group/mcp-scanner
+- CLI Reference: https://github.com/devlab-group/mcp-scanner/blob/master/docs/cli.md
+- Programmatic API: https://github.com/devlab-group/mcp-scanner/blob/master/docs/api.md
+- Architecture: https://github.com/devlab-group/mcp-scanner/blob/master/docs/architecture.md
+- Threat Model: https://github.com/devlab-group/mcp-scanner/blob/master/docs/threat-model.md
+- JSON Result Schema: https://github.com/devlab-group/mcp-scanner/blob/master/docs/result-schema.md
+- Language Compatibility: https://github.com/devlab-group/mcp-scanner/blob/master/docs/compatibility.md
+
+## Quick Commands
+- `go install github.com/devlab-group/mcp-scanner/cmd/mcp-scanner@latest`
+- `mcp-scanner source ./my-mcp-server`
+- `mcp-scanner package npm:@example/mcp-server@1.0.0`
