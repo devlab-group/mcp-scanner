@@ -107,10 +107,23 @@ app.listen(8123, BIND);
 	}
 }
 
+// localhost is not exposed to the network; with no Host or Origin check it is reported for DNS
+// rebinding instead (rebinding_test.go)
 func TestTSLocalhostIsNotExposed(t *testing.T) {
-	none(t, run(t, tsServer(`app.post("/mcp", (req, res) => transport.handleRequest(req, res, req.body));
+	res := run(t, tsServer(`app.post("/mcp", (req, res) => transport.handleRequest(req, res, req.body));
 app.listen(8123, process.env.HOST || "127.0.0.1");
-`)))
+`))
+	noRule(t, res, RuleNetworkExposed)
+	only(t, res, RuleDNSRebinding)
+}
+
+func noRule(t *testing.T, res model.AnalyzerResult, rule string) {
+	t.Helper()
+	for _, f := range res.Findings {
+		if f.RuleID == rule {
+			t.Errorf("unexpected %s %s at %s:%d", f.RuleID, f.Severity, f.File, f.Line)
+		}
+	}
 }
 
 func TestTSApiKeyCheckSuppresses(t *testing.T) {
@@ -227,7 +240,15 @@ app.listen(8123, "127.0.0.1");
 	files["test/e2e.test.ts"] = tsHead + `app.post("/mcp", (req, res) => transport.handleRequest(req, res, req.body));
 app.listen(0, "0.0.0.0");
 `
-	none(t, run(t, files))
+	// the test server on 0.0.0.0 is no endpoint; the real one on localhost is reported for DNS
+	// rebinding only
+	res := run(t, files)
+	noRule(t, res, RuleNetworkExposed)
+	for _, f := range res.Findings {
+		if strings.Contains(f.File, "test/") {
+			t.Errorf("finding in a test file: %s %s:%d", f.RuleID, f.File, f.Line)
+		}
+	}
 }
 
 const pyHead = `import os

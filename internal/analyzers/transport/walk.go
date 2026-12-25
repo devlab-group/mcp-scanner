@@ -68,6 +68,9 @@ func (s *scan) js(f *file, fx *facts, n *sitter.Node) {
 			if ctor != "SSEServerTransport" && jsStateful(f, n) {
 				fx.statefulHTTP = true
 			}
+			if f.jsRebindingOption(n) {
+				fx.rebindGuards = append(fx.rebindGuards, f.site(n, "new "+ctor+" with enableDnsRebindingProtection and an allowed list"))
+			}
 		case "Hono", "Koa", "Elysia":
 			fx.servers = append(fx.servers, f.site(n, "new "+ctor))
 		}
@@ -77,6 +80,12 @@ func (s *scan) js(f *file, fx *facts, n *sitter.Node) {
 		obj := n.ChildByFieldName("object")
 		if obj != nil && strings.HasSuffix(strings.ToLower(f.text(obj)), "headers") && strings.EqualFold(f.text(n.ChildByFieldName("property")), "origin") && (inCondition(n) || f.rejectsNear(n)) && !inCORSHeaderSet(f, n) {
 			fx.originChecks = append(fx.originChecks, f.site(n, "tests the request's Origin header"))
+		}
+		if obj != nil && (inCondition(n) || f.rejectsNear(n)) {
+			o, prop := strings.ToLower(f.text(obj)), f.text(n.ChildByFieldName("property"))
+			if strings.HasSuffix(o, "headers") && strings.EqualFold(prop, "host") || prop == "hostname" && (strings.HasSuffix(o, "req") || strings.HasSuffix(o, "request")) {
+				fx.hostChecks = append(fx.hostChecks, f.site(n, "tests the request's Host header"))
+			}
 		}
 		if obj != nil && strings.HasSuffix(strings.ToLower(f.text(obj)), "headers") && authHeader(f.text(n.ChildByFieldName("property"))) && !assignedTo(n) {
 			f.headerAuth(fx, n, f.text(n.ChildByFieldName("property")))
@@ -176,6 +185,8 @@ func (s *scan) jsCall(f *file, fx *facts, n *sitter.Node) {
 		}
 		b := classifyHost(f.evalJS(host, 0), bindAll)
 		fx.listens = append(fx.listens, listenSite{f.site(n, "serve() "+hostDetail(f, host, "no hostname")), b})
+	case last == "hostHeaderValidation" || last == "localhostHostValidation" || last == "originValidation" || last == "localhostOriginValidation":
+		fx.rebindGuards = append(fx.rebindGuards, f.site(n, callee+"()"))
 	case callee == "cors":
 		s.jsCors(f, fx, n, args)
 	case (last == "setHeader" || last == "header" || last == "set" || last == "append") && len(args) >= 2:
@@ -198,8 +209,35 @@ func (s *scan) jsCall(f *file, fx *facts, n *sitter.Node) {
 			if strings.Contains(recv, "header") || strings.Contains(recv, "req") {
 				f.headerAuth(fx, n, v)
 			}
+		} else if ok && strings.EqualFold(v, "host") && (inCondition(n) || f.rejectsNear(n)) {
+			fx.hostChecks = append(fx.hostChecks, f.site(n, "tests the request's Host header"))
 		}
 	}
+}
+
+// jsRebindingOption reports a new SDK transport whose options turn enableDnsRebindingProtection on
+// together with a non-empty allowedHosts or allowedOrigins: the SDK checks Host and Origin only
+// against a configured list, so the flag alone checks nothing
+func (f *file) jsRebindingOption(n *sitter.Node) bool {
+	args := namedArgs(n.ChildByFieldName("arguments"))
+	if len(args) == 0 || args[0].Kind() != "object" {
+		return false
+	}
+	flag := f.objectField(args[0], "enableDnsRebindingProtection")
+	if flag == nil || strings.TrimSpace(f.text(flag)) != "true" {
+		return false
+	}
+	for _, k := range []string{"allowedHosts", "allowedOrigins"} {
+		v := f.objectField(args[0], k)
+		if v == nil {
+			continue
+		}
+		if v.Kind() == "array" && v.NamedChildCount() == 0 {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // socketName is a variable that names a unix socket or a named pipe (socketPath, bridgeSocket,
@@ -355,6 +393,16 @@ func (s *scan) pyCall(f *file, fx *facts, n *sitter.Node) {
 		}
 		fx.endpoints = append(fx.endpoints, f.site(n, callee+"(transport="+name+")"))
 		s.pyHost(f, fx, n, callee, kw["host"])
+	case last == "SseServerTransport" || last == "StreamableHTTPSessionManager":
+		// the low-level SDK transports: Host and Origin are checked only with security_settings
+		fx.endpoints = append(fx.endpoints, f.site(n, callee+"()"))
+		if v := kw["security_settings"]; v != nil && strings.TrimSpace(f.text(v)) != "None" {
+			fx.rebindGuards = append(fx.rebindGuards, f.site(n, callee+"(security_settings=...)"))
+		}
+	case last == "TransportSecuritySettings":
+		if v := kw["enable_dns_rebinding_protection"]; v != nil && strings.TrimSpace(f.text(v)) == "False" {
+			fx.rebindOff = append(fx.rebindOff, f.site(n, "TransportSecuritySettings(enable_dns_rebinding_protection=False)"))
+		}
 	case last == "sse_app" || last == "streamable_http_app" || last == "http_app":
 		fx.endpoints = append(fx.endpoints, f.site(n, callee+"()"))
 		if last != "sse_app" && !f.pyStateless(n, kw) {
@@ -398,6 +446,9 @@ func (s *scan) pyCall(f *file, fx *facts, n *sitter.Node) {
 		}
 		if ok && strings.EqualFold(v, "origin") && (inCondition(n) || f.rejectsNear(n)) {
 			fx.originChecks = append(fx.originChecks, f.site(n, "tests the request's Origin header"))
+		}
+		if ok && strings.EqualFold(v, "host") && (inCondition(n) || f.rejectsNear(n)) {
+			fx.hostChecks = append(fx.hostChecks, f.site(n, "tests the request's Host header"))
 		}
 	case pyAuthNames[last]:
 		if last == "AuthSettings" && (insideAnyFunction(n, functionKinds[f.lang]) || f.underNonTransportCondition(n)) {
@@ -443,6 +494,15 @@ func (s *scan) goNode(f *file, fx *facts, n *sitter.Node) {
 		s.goCall(f, fx, n)
 	case "keyed_element":
 		s.goKeyed(f, fx, n)
+		if k := n.NamedChild(0); k != nil && strings.TrimSpace(f.text(k)) == "DisableLocalhostProtection" {
+			if v := n.NamedChild(1); v != nil && strings.TrimSpace(f.text(v)) == "true" {
+				fx.rebindOff = append(fx.rebindOff, f.site(n, "DisableLocalhostProtection: true"))
+			}
+		}
+	case "selector_expression":
+		if fld := n.ChildByFieldName("field"); fld != nil && f.text(fld) == "Host" && inCondition(n) {
+			fx.hostChecks = append(fx.hostChecks, f.site(n, "tests the request's Host header"))
+		}
 	case "interpreted_string_literal", "raw_string_literal":
 		s.markerString(f, fx, n)
 	}
@@ -480,7 +540,11 @@ func (s *scan) goCall(f *file, fx *facts, n *sitter.Node) {
 			f.headerAuth(fx, n, v)
 		} else if ok && strings.EqualFold(v, "origin") && inCondition(n) {
 			fx.originChecks = append(fx.originChecks, f.site(n, "tests the request's Origin header"))
+		} else if ok && strings.EqualFold(v, "host") && inCondition(n) {
+			fx.hostChecks = append(fx.hostChecks, f.site(n, "tests the request's Host header"))
 		}
+	case (last == "WithDisableLocalhostProtection" || last == "WithSSEDisableLocalhostProtection") && len(args) == 1 && strings.TrimSpace(f.text(args[0])) == "true":
+		fx.rebindOff = append(fx.rebindOff, f.site(n, callee+"(true)"))
 	case strings.Contains(last, "RequireBearerToken") || last == "BearerAuth" || last == "JWTAuth" || last == "BasicAuth" && strings.Contains(callee, "."):
 		fx.auth = append(fx.auth, authSite{f.site(n, callee+"()"), f.conditional(n)})
 	}

@@ -32,6 +32,7 @@ const name = "transport"
 const (
 	RuleNetworkExposed   = "transport.network_exposed"
 	RuleBrowserReachable = "transport.browser_reachable"
+	RuleDNSRebinding     = "transport.dns_rebinding"
 )
 
 func init() { analyzer.Register(&Analyzer{}) }
@@ -67,7 +68,7 @@ func (*Analyzer) Describe() analyzer.Description {
 			"the listen address is read when it is a literal, a same-file constant, or an environment variable with a literal default; a value computed elsewhere leaves the endpoint unplaced and unreported",
 			"authentication is recognised by reads of the Authorization or an API-key request header and by known SDK and framework middlewares, in the server file, its directory and the local modules it imports; a check by any other means is not seen, and one check there counts for all of the server's routes",
 			"what the tools can do is the sink catalogue's view of everything their handlers statically reach inside the server's package; a capability the catalogue does not know (a cloud SDK call, desktop automation, a Docker client in Go) only counts through the credentials the server reads, and cleanup of the server's own temporary files or a public read-only service can still be weighed too high",
-			"DNS rebinding (a localhost endpoint that checks neither Host nor Origin) is not reported yet",
+			"DNS rebinding is reported for an endpoint that listens only on localhost and checks neither Host nor Origin; the SDKs' own protection counts as a check where it is on by default (Python FastMCP and the standalone fastmcp package on a localhost host, the Go SDKs, the TypeScript createMcpExpressApp/createMcpHonoApp helpers) unless turned off in the code, so a server pinned to an older SDK release without that default is not reported; a check done in a helper the scanner does not recognise still yields a finding for review",
 		},
 	}
 }
@@ -302,6 +303,15 @@ type endpointGroup struct {
 	built    bool
 	// originChecks are Origin allowlist tests in the files that guard the endpoint
 	originChecks []site
+	// hostChecks, rebindGuards and rebindOff are the Host header tests, the DNS rebinding
+	// protections turned on and the default protections turned off in those files
+	hostChecks, rebindGuards, rebindOff []site
+	// endpoints are every MCP endpoint site of the server file (an app helper and a transport)
+	endpoints []site
+	// lowLevelOnly is set when the file's only endpoints are Python's low-level transports
+	// (SseServerTransport, StreamableHTTPSessionManager): those feed the DNS rebinding check alone,
+	// so network exposure and CORS findings keep what they read before
+	lowLevelOnly bool
 	// stateful is a Streamable HTTP endpoint with session ids; sessionExposed is set when the
 	// server names Mcp-Session-Id, as an exposed CORS header must be
 	stateful, sessionExposed bool
@@ -358,10 +368,20 @@ func (a *analysis) groups() []endpointGroup {
 			if fq, ok := a.facts[q]; ok && !testPath.MatchString(q) {
 				grp.auth = append(grp.auth, fq.auth...)
 				grp.originChecks = append(grp.originChecks, fq.originChecks...)
+				grp.hostChecks = append(grp.hostChecks, fq.hostChecks...)
+				grp.rebindGuards = append(grp.rebindGuards, fq.rebindGuards...)
+				grp.rebindOff = append(grp.rebindOff, fq.rebindOff...)
 				grp.sessionExposed = grp.sessionExposed || fq.sessionHeaderNamed
 			}
 		}
 		grp.stateful = fx.statefulHTTP
+		grp.endpoints = fx.endpoints
+		grp.lowLevelOnly = dispatch == ""
+		for _, e := range fx.endpoints {
+			if !strings.Contains(e.Detail, "SseServerTransport") && !strings.Contains(e.Detail, "StreamableHTTPSessionManager") {
+				grp.lowLevelOnly = false
+			}
+		}
 		out = append(out, grp)
 	}
 	// a compiled copy (dist/, build/) of a server whose source is also here is the same endpoint
@@ -599,15 +619,22 @@ func (a *analysis) findings() []model.Finding {
 		if len(unconditional) > 0 {
 			continue
 		}
-		if l, ok := worstListen(grp.listens); ok && l.Bind == bindAll {
+		if l, ok := worstListen(grp.listens); ok && l.Bind == bindAll && !grp.lowLevelOnly {
 			key := RuleNetworkExposed + "|" + l.File + fmt.Sprint(l.Line)
 			if !seen[key] {
 				seen[key] = true
 				out = append(out, a.exposedFinding(grp, l, pw, conditional))
 			}
 		}
+		if l, ok := a.rebindable(grp); ok {
+			key := RuleDNSRebinding + "|" + l.File + fmt.Sprint(l.Line)
+			if !seen[key] {
+				seen[key] = true
+				out = append(out, a.rebindingFinding(grp, l, pw, conditional))
+			}
+		}
 		for _, c := range grp.cors {
-			if len(grp.originChecks) > 0 {
+			if len(grp.originChecks) > 0 || grp.lowLevelOnly {
 				// an Origin allowlist in front of the route refuses other sites whatever CORS says
 				break
 			}
@@ -620,6 +647,91 @@ func (a *analysis) findings() []model.Finding {
 		}
 	}
 	return out
+}
+
+// rebindable is the listen site of an endpoint a page can reach by DNS rebinding: it listens only
+// on localhost (a TCP port, not a local socket), and nothing in the files that guard it checks Host
+// or Origin - no test of either header, no SDK validation turned on, and no transport whose
+// protection is on by default unless the code turns that default off. A rebound page is
+// same-origin to the browser, so CORS does not matter; authentication does, and is checked first.
+func (a *analysis) rebindable(grp endpointGroup) (listenSite, bool) {
+	l, ok := worstListen(grp.listens)
+	if !ok || l.Bind != bindLocal {
+		return listenSite{}, false
+	}
+	for _, ls := range grp.listens {
+		if strings.Contains(ls.Detail, "local socket") {
+			return listenSite{}, false
+		}
+	}
+	if len(grp.originChecks) > 0 || len(grp.hostChecks) > 0 || len(grp.rebindGuards) > 0 {
+		return listenSite{}, false
+	}
+	if len(grp.rebindOff) == 0 {
+		for _, ep := range grp.endpoints {
+			if protectedByDefault(grp.file, ep.Detail) {
+				return listenSite{}, false
+			}
+		}
+	}
+	return l, true
+}
+
+// protectedByDefault reports an endpoint whose SDK checks Host and Origin for a localhost host
+// without being asked: Python FastMCP's run/sse_app/streamable_http_app/http_app (the SDK and the
+// standalone fastmcp package), the Go SDKs' HTTP servers and handlers, and the TypeScript
+// createMcpExpressApp/createMcpHonoApp helpers. The TypeScript transports themselves, Python's
+// low-level transports and a hand-written JSON-RPC server check nothing by default.
+func protectedByDefault(file, detail string) bool {
+	switch {
+	case strings.HasPrefix(detail, "new "):
+		return false
+	case strings.Contains(detail, "createMcpExpressApp") || strings.Contains(detail, "createMcpHonoApp"):
+		return true
+	case strings.Contains(detail, "SseServerTransport") || strings.Contains(detail, "StreamableHTTPSessionManager"):
+		return false
+	case strings.HasSuffix(file, ".py"):
+		return true
+	case strings.HasSuffix(file, ".go"):
+		return strings.Contains(detail, "NewSSEServer") || strings.Contains(detail, "NewStreamableHTTPServer") || strings.Contains(detail, "NewStreamableHTTPHandler") || strings.Contains(detail, "NewSSEHandler")
+	}
+	return false
+}
+
+func (a *analysis) rebindingFinding(grp endpointGroup, l listenSite, pw power, conditional []authSite) model.Finding {
+	sev, conf, weighed, weighedReason := weigh(pw, conditional, l.File, a.launched(grp.scope, grp.file))
+	triage, reason := model.TriageNeedsReview, "the endpoint is localhost-only and no Host or Origin check was found; whether the user's browser lets a rebound page through (some ask before a site reaches the local network) and whether a check lives in code the scanner did not recognise decide between a real exposure and noise"
+	if weighed == model.TriageContext {
+		// the tools reach nothing beyond what a caller could do without the server
+		triage, reason = weighed, weighedReason
+	}
+	what := toolSummary(pw)
+	desc := fmt.Sprintf("The MCP endpoint (%s, %s:%d) listens only on localhost (%s, %s:%d), and nothing in the server's package checks the Host or Origin header or turns on the SDK's DNS rebinding protection. A web page whose domain is rebound to 127.0.0.1 is same-origin to the browser, so while the server runs any site the user opens can send it requests and call the tools. %s",
+		grp.endpoint.Detail, grp.endpoint.File, grp.endpoint.Line, l.Detail, l.File, l.Line, what)
+	ev := []model.Evidence{
+		{Level: model.EvidenceStatic, Kind: "network_endpoint", Description: grp.endpoint.Detail, File: grp.endpoint.File, Line: grp.endpoint.Line},
+		{Level: model.EvidenceStatic, Kind: "listen_address", Description: l.Detail, File: l.File, Line: l.Line},
+	}
+	for _, off := range grp.rebindOff {
+		ev = append(ev, model.Evidence{Level: model.EvidenceStatic, Kind: "protection_disabled", Description: off.Detail, File: off.File, Line: off.Line})
+	}
+	ev = append(ev, powerEvidence(pw)...)
+	return model.Finding{
+		RuleID:        RuleDNSRebinding,
+		Analyzer:      name,
+		Category:      "cross_origin_access",
+		Title:         "Localhost MCP endpoint checks neither Host nor Origin (DNS rebinding)",
+		Severity:      sev,
+		Confidence:    conf,
+		EvidenceLevel: model.EvidenceStatic,
+		File:          l.File,
+		Line:          l.Line,
+		Description:   desc,
+		Remediation:   "Validate the Host header against the server's own localhost names and refuse an unknown Origin (the MCP specification requires Origin validation): use the SDK's protection (createMcpExpressApp, hostHeaderValidation, TransportSecuritySettings, or the transport's allowedHosts/allowedOrigins), or require a token on every request.",
+		Evidence:      ev,
+		Triage:        triage,
+		TriageReason:  reason,
+	}
 }
 
 func uniqStrings(xs []string) []string {

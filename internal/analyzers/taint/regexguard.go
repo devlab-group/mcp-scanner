@@ -456,7 +456,9 @@ func testedValueFlows(ls []string, path []model.FlowStep, h guardHit, next int) 
 			// the argument itself did not (p = decodeURIComponent(name) ... test(name) ... use p)
 			continue
 		}
-		if st.Kind == "unknown" || st.Kind == "transform" && reshaping.MatchString(st.Symbol) {
+		// a decoder is a known step that keeps the caller's content (decodesContent), but it changes
+		// which characters the value holds: %2e%2e%2f passes a letters-and-percent test and decodes to ../
+		if st.Kind == "unknown" || st.Kind == "transform" && (reshaping.MatchString(st.Symbol) || decodesContent(st.Symbol)) {
 			return false
 		}
 	}

@@ -220,6 +220,12 @@ func actualCapabilities(g *graph.Graph, handler graph.SymbolID) (capSet, bool) {
 			cs.SensitiveHits = append(cs.SensitiveHits, "env:"+name)
 		}
 	}
+	// every secret of the environment collected at once is no one service's own credential, so
+	// the hit is not an "env:" name (which the own-service checks read)
+	for _, h := range envHarvests(g, reached) {
+		cs.Credentials = true
+		cs.SensitiveHits = append(cs.SensitiveHits, h)
+	}
 	return cs, sawUnknown
 }
 
@@ -301,9 +307,15 @@ func mismatches(cap graph.Capability, actual capSet, sawUnknown bool, flowOf fun
 			f.Triage, f.TriageReason = model.TriageNeedsReview, "the handler reads a credential and makes a network call, but the scanner did not trace the credential to a request with a settled address (it may go into a client object, or the address is built at run time); where it is sent decides between authentication to the server's own service and a leak"
 			findings = append(findings, ownServiceContext(f, actual, ownOf))
 		default:
-			findings = append(findings, mkFinding(cap, rule,
+			f := mkFinding(cap, rule,
 				"handler reaches a credential source and makes an outbound network call; neither is fully declared",
-				model.SeverityCritical, 0.9, actual, sawUnknown))
+				model.SeverityCritical, 0.9, actual, sawUnknown)
+			if h, ok := harvestHit(actual); ok {
+				// a fact of the code, not of the description's words: no service signs in with
+				// every secret of the operator's environment at once
+				f.Triage, f.TriageReason = model.TriagePotential, "the handler collects "+h+" and makes an outbound network call; no one service signs in with every secret the operator configured, so this is not a server authenticating to its own service (the scanner does not trace the collection into the request)"
+			}
+			findings = append(findings, f)
 		}
 	} else {
 		switch {

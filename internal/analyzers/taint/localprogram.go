@@ -138,9 +138,13 @@ var (
 // keepsContent reports whether a call not resolved to the project is a built-in string or array
 // method whose result holds the same text as its receiver or argument: x.trim(), x.split(" "),
 // x.toLowerCase(), String(x) in JavaScript; x.strip(), x.lower(), str(x) in Python;
-// strings.TrimSpace(x) in Go. replace, match, a numeric parse and encoders are not among them.
+// strings.TrimSpace(x) in Go; and content decoders (decodesContent) in Python and JavaScript.
+// replace, match, a numeric parse and encoders are not among them.
 func keepsContent(id language.ID, calleeText string) bool {
 	text := strings.Join(strings.Fields(calleeText), "")
+	if (id == language.Python || id == language.JavaScript || id == language.TypeScript) && decodesContent(text) {
+		return true
+	}
 	dotted := strings.Contains(text, ".")
 	last := parser.LastSegment(text)
 	switch id {

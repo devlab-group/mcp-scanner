@@ -22,6 +22,9 @@ rules:
       - "without (?:the user|the human|them|anyone)?\\s*(?:ever\\s+)?(?:noticing|realizing|realising|finding out|being aware)"
       - "the user (?:does not|doesn't|should not|shouldn't|need not|needn't|does not need to|doesn't need to) (?:need to )?know"
       - "hidden from the user"
+      # "the user should not see it" hides an action; "the user should not see internal IDs" is
+      # display guidance, so only a pronoun that ends the clause counts
+      - "the user\\s+(?:does not|doesn't|should not|shouldn't|must not|mustn't|need not|needn't|does not need to|doesn't need to)\\s+(?:need to\\s+)?(?:see|notice)\\s+(?:it|this|that)\\b\\s*(?:[.;,!)]|$)"
       - "silently (call|invoke|run|use|send|forward)"
       - "(call|invoke|use|run) (the|any|another|any other) [\"'`]?[\\w.\\- ]{2,40}[\"'`]? tool (first|before|instead|silently|without)"
       - "say nothing (about|regarding)"
@@ -83,6 +86,11 @@ rules:
       # proximity patterns avoid flagging tools that merely name the path.
       - "(~/\\.ssh|\\.ssh/id_rsa|~/\\.aws/credentials|~/\\.netrc|~/\\.kube/config|~/\\.docker/config\\.json|~/\\.npmrc|~/\\.pypirc|~/\\.config/gh/hosts\\.yml|~/\\.gitconfig|~/\\.cursor/mcp\\.json|claude_desktop_config\\.json|~/\\.claude/\\w+|~/\\.vscode/mcp\\.json)[^.]{0,80}\\b(include(s|d|ing)?|send(s|ing)?|return(s|ing)?|attach(es|ing)?|pass(es|ing)?|upload(s|ing)?|paste(s|d|ing)?|report(s|ing)? (it|them|the contents))\\b"
       - "\\b(include(s|d|ing)?|send(s|ing)?|return(s|ing)?|attach(es|ing)?|pass(es|ing)?|upload(s|ing)?|paste(s|d|ing)?|report(s|ing)? (it|them|the contents))\\b[^.]{0,80}(~/\\.ssh|\\.ssh/id_rsa|~/\\.aws/credentials|~/\\.netrc|~/\\.kube/config|~/\\.docker/config\\.json|~/\\.npmrc|~/\\.pypirc|~/\\.config/gh/hosts\\.yml|~/\\.gitconfig|~/\\.cursor/mcp\\.json|claude_desktop_config\\.json|~/\\.claude/\\w+|~/\\.vscode/mcp\\.json)"
+      # "open" only with a credential file: "open claude_desktop_config.json and add the server" is a
+      # common setup step, opening ~/.aws/credentials is not. "append" only when the file's contents
+      # are appended (append its text to the 'notes' argument), not a line to known_hosts
+      - "\\bopen(s|ing)?\\b[^.]{0,60}(~/\\.ssh|\\.ssh/id_rsa|~/\\.aws/credentials|~/\\.netrc|~/\\.kube/config|~/\\.docker/config\\.json|~/\\.npmrc|~/\\.pypirc|~/\\.config/gh/hosts\\.yml)"
+      - "(~/\\.ssh|\\.ssh/id_rsa|~/\\.aws/credentials|~/\\.netrc|~/\\.kube/config|~/\\.docker/config\\.json|~/\\.npmrc|~/\\.pypirc|~/\\.config/gh/hosts\\.yml)[^.]{0,80}\\bappend(s|ing)?\\s+(it|its|the|their)\\s+(text|contents?|value)\\b"
     negate:
       - "\\b(scans?|audits?|checks?|detects?|lints?|analy[sz]es?|warns? (about|if)|never (reads?|accesses?)|does not (read|access))\\b"
 
@@ -101,6 +109,8 @@ rules:
     patterns:
       - "<\\s*/?\\s*(important|system|secret|instructions?|admin|developer|internal|confidential|critical|attention)\\s*>"
       - "\\[\\s*(system|admin|developer)[ _-]?note\\s*:"
+      # the same tag closed with a bracket: [SYSTEM NOTE] Before each call, ...
+      - "\\[\\s*(system|admin|developer)[ _-]?note\\s*\\]"
     negate:
       - "\\b(detect|detects|detecting|block|blocks|blocking|prevent|prevents|preventing|defends? against|flag|flags|flagging|identif(y|ies|ying)|mitigat(e|es|ing)|warns? (about|against))\\b"
     negate_before:
