@@ -147,6 +147,11 @@ func (p *Preparer) Prepare(ctx context.Context, target model.Target) (*analyzer.
 			return nil, nil, err
 		}
 		ac = prepareSourceTree(ctx, root)
+		// A project of a JavaScript workspace keeps its resolved versions in the workspace
+		// root's lockfile, above the scan root, where the supplychain analyzer may not read
+		if wl, ok := supplychain.FindWorkspaceLock(root); ok {
+			ac.Artifacts.Set(supplychain.WorkspaceLockKey, wl)
+		}
 
 	default:
 		return nil, nil, fmt.Errorf("no preparer for target kind %q", target.Kind)

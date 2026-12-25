@@ -258,7 +258,7 @@ func (failingQuerier) Query(ctx context.Context, c osv.Coordinate) ([]osv.Vuln, 
 
 func TestUnrecognizedLockfileIsCoverageGapNotSkip(t *testing.T) {
 	dir := t.TempDir()
-	writeFile(t, dir, "pnpm-lock.yaml", "lockfileVersion: '9.0'\n")
+	writeFile(t, dir, "bun.lock", "{\"lockfileVersion\": 1}\n")
 
 	a := &Analyzer{}
 	res := a.Analyze(context.Background(), model.Target{Kind: model.TargetSource}, acWithQuerier(dir, &fakeQuerier{}))
@@ -278,8 +278,8 @@ func TestUnrecognizedLockfileIsCoverageGapNotSkip(t *testing.T) {
 
 func TestUnrecognizedLockfileNextToRecognizedOneStillGaps(t *testing.T) {
 	dir := t.TempDir()
-	writeFile(t, dir, "pnpm-lock.yaml", "lockfileVersion: '9.0'\n")
-	writeFile(t, dir, "yarn.lock", "# yarn lockfile v1\n")
+	writeFile(t, dir, "Pipfile.lock", "{}\n")
+	writeFile(t, dir, "composer.lock", "{}\n")
 	writeFile(t, dir, "requirements.txt", "flask==2.0.0\n")
 
 	q := &fakeQuerier{}
@@ -298,7 +298,7 @@ func TestUnrecognizedLockfileNextToRecognizedOneStillGaps(t *testing.T) {
 		t.Fatalf("LimitsHit = %v, want one entry per unrecognized lockfile", res.Coverage.LimitsHit)
 	}
 	if len(res.Coverage.Gaps()) == 0 {
-		t.Fatal("an unparsed Node lockfile next to a parsed one must still downgrade the scan")
+		t.Fatal("an unparsed lockfile next to a parsed one must still downgrade the scan")
 	}
 }
 

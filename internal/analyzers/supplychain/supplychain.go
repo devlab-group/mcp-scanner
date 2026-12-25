@@ -47,11 +47,11 @@ func (a *Analyzer) AppliesTo(kind model.TargetKind) bool {
 func (a *Analyzer) Describe() analyzer.Description {
 	return analyzer.Description{
 		Name:            name,
-		Purpose:         "Parses lockfiles (go.sum/go.mod, package-lock.json, requirements.txt/poetry.lock, Cargo.lock) and the scanned package's own coordinate, then checks them against the OSV vulnerability database.",
+		Purpose:         "Parses lockfiles (go.sum/go.mod, package-lock.json, pnpm-lock.yaml, yarn.lock, requirements.txt/poetry.lock/uv.lock, Cargo.lock) and the scanned package's own coordinate, then checks them against the OSV vulnerability database. A project of a JavaScript workspace is checked against the workspace root's lockfile.",
 		Threats:         []string{"known_vulnerable_dependency", "known_vulnerable_package"},
 		Evidence:        []model.EvidenceLevel{model.EvidenceStatic},
 		Active:          false,
-		Limitations:     []string{"only catches vulnerabilities OSV already knows about", "a lockfile format this parser does not recognize (pnpm-lock.yaml, yarn.lock, Pipfile.lock, pdm.lock, composer.lock, gradle.lockfile, Gemfile.lock) is reported as a coverage gap, not silently ignored", "vendor/ and node_modules/ trees are excluded from lockfile discovery - the same tradeoff internal/source/inventory makes for source code - which always downgrades the scan when one of those directories is present", "a package.json, pyproject.toml, setup.py or Cargo.toml with no lockfile beside it declares dependency ranges, not resolved versions - an ordinary checkout commonly ships only the manifest, and that gap is reported, not silently passed as clean", "a requirements.txt dependency without an exact == version is reported as a coverage gap"},
+		Limitations:     []string{"only catches vulnerabilities OSV already knows about", "a lockfile format this parser does not recognize (Pipfile.lock, pdm.lock, composer.lock, gradle.lockfile, Gemfile.lock, bun.lock) is reported as a coverage gap, not silently ignored", "yarn.lock records no development flag: a dependency is development-only when the package.json files beside it say so, and nothing is when one of the projects it serves cannot be read (a yarn 1 workspace)", "vendor/ and node_modules/ trees are excluded from lockfile discovery - the same tradeoff internal/source/inventory makes for source code - which always downgrades the scan when one of those directories is present", "a package.json, pyproject.toml, setup.py or Cargo.toml with no lockfile beside it declares dependency ranges, not resolved versions - an ordinary checkout commonly ships only the manifest, and that gap is reported, not silently passed as clean", "a requirements.txt dependency without an exact == version is reported as a coverage gap"},
 		RequiresNetwork: true,
 	}
 }
@@ -59,7 +59,12 @@ func (a *Analyzer) Describe() analyzer.Description {
 type lockfileParser struct {
 	match func(base string) bool
 	parse func(data []byte) (parsed, error)
+	// parseAt is used instead of parse by a format that needs the files beside the lockfile
+	// (yarn.lock: which package.json dependencies are devDependencies)
+	parseAt func(root *os.Root, rel string, data []byte) (parsed, error)
 }
+
+func (p lockfileParser) supported() bool { return p.parse != nil || p.parseAt != nil }
 
 // parsed is what one lockfile parser learned. It separates unpinned dependencies that were read
 // but cannot be queried from included content that was never opened and must downgrade coverage.
@@ -85,6 +90,8 @@ var lockfileParsers = []lockfileParser{
 	// tarball and this one is, which makes it the one an npm package
 	// target actually ships
 	{match: eq("npm-shrinkwrap.json"), parse: parsePackageLock},
+	{match: eq("pnpm-lock.yaml"), parse: parsePnpmLock},
+	{match: eq("yarn.lock"), parseAt: parseYarnLockAt},
 	{match: eq("requirements.txt"), parse: parseRequirements},
 	{match: eq("poetry.lock"), parse: parsePoetryLock},
 	{match: eq("uv.lock"), parse: parseUvLock},
@@ -96,8 +103,6 @@ var lockfileParsers = []lockfileParser{
 // never examined, so it must not read as clean just because nothing matched
 // lockfileParsers.
 var unrecognizedLockfileNames = map[string]bool{
-	"pnpm-lock.yaml":  true,
-	"yarn.lock":       true,
 	"Pipfile.lock":    true,
 	"pdm.lock":        true,
 	"composer.lock":   true,
@@ -124,7 +129,7 @@ var manifestNames = map[string]bool{
 // gap or the same dependencies.
 var supersededBy = map[string][]string{
 	"go.mod":         {"go.sum"},
-	"package.json":   {"package-lock.json", "npm-shrinkwrap.json"},
+	"package.json":   {"package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock"},
 	"pyproject.toml": {"poetry.lock"},
 	"Cargo.toml":     {"Cargo.lock"},
 }
@@ -166,6 +171,26 @@ func withNotes(f func([]byte) ([]osv.Coordinate, []string, error)) func([]byte) 
 func parsePackageLock(data []byte) (parsed, error) {
 	coords, notes, err := osv.ParsePackageLock(data)
 	return parsed{coords: coords, notes: notes, devOnly: osv.PackageLockDevOnly(data)}, err
+}
+
+func parsePnpmLock(data []byte) (parsed, error) {
+	coords, devOnly, notes, err := osv.ParsePnpmLock(data, "")
+	return parsed{coords: coords, notes: notes, devOnly: devOnly}, err
+}
+
+// parseYarnLockAt reads a yarn.lock with the package.json files of the projects it serves, which
+// are what tell a devDependency from a dependency
+func parseYarnLockAt(root *os.Root, rel string, data []byte) (parsed, error) {
+	coords, devOnly, notes, err := osv.ParseYarnLock(data, manifestReader(root, path.Dir(rel)), "")
+	return parsed{coords: coords, notes: notes, devOnly: devOnly}, err
+}
+
+// manifestReader reads package.json files relative to dir, through root
+func manifestReader(root *os.Root, dir string) osv.ManifestReader {
+	return func(rel string) ([]byte, bool) {
+		data, truncated, err := readLockfileCapped(root, path.Join(dir, rel))
+		return data, err == nil && !truncated
+	}
 }
 
 func parsePoetryLock(data []byte) (parsed, error) {
@@ -283,10 +308,12 @@ func (a *Analyzer) Analyze(ctx context.Context, target model.Target, ac *analyze
 				res.Coverage.LimitsHit = append(res.Coverage.LimitsHit, reason)
 				res.Coverage.SkipReasons = append(res.Coverage.SkipReasons, reason)
 			}
+			wl, _ := analyzer.Get[*supplychain.WorkspaceLock](ac.Artifacts, supplychain.WorkspaceLockKey)
+			covered := newWorkspaceCover(root, found)
 			for _, lf := range found {
 				res.Coverage.FilesDiscovered++
 
-				if lf.parser.parse == nil {
+				if !lf.parser.supported() {
 					// This is an unsupported lockfile or a manifest with no resolving lockfile. It is counted as
 					// skipped and recorded in LimitsHit, because SkipReasons plus balanced counters would
 					// otherwise treat unchecked dependencies as complete coverage; the same text goes in
@@ -307,6 +334,33 @@ func (a *Analyzer) Analyze(ctx context.Context, target model.Target, ac *analyze
 							// exists to catch a scan that examined nothing.
 							res.Coverage.FilesParsed++
 							continue
+						}
+						// A project of a workspace whose lockfile is in this tree: that lockfile
+						// is parsed whole below and already holds this project's versions
+						if path.Base(lf.rel) == "package.json" && covered.covers(path.Dir(lf.rel)) {
+							res.Coverage.FilesParsed++
+							continue
+						}
+						// The scan root is a project of a workspace whose lockfile is above it
+						if lf.rel == "package.json" && wl != nil {
+							out, err := parseWorkspaceMember(root, wl)
+							switch {
+							case err == nil:
+								res.Coverage.FilesParsed++ // the manifest, resolved by the lockfile
+								res.Coverage.FilesDiscovered++
+								res.Coverage.FilesParsed++ // the workspace lockfile
+								for _, note := range out.notes {
+									res.Coverage.LimitsHit = append(res.Coverage.LimitsHit, wl.Label+": "+note)
+								}
+								for _, c := range out.coords {
+									hits = append(hits, coordHit{coord: c, file: wl.Label, dev: out.devOnly[c]})
+								}
+								continue
+							case errors.Is(err, osv.ErrNotWorkspaceMember):
+								res.Warnings = append(res.Warnings, fmt.Sprintf("%s: the nearest workspace lockfile does not list %q as a workspace project, so it was not used", wl.Label, wl.Member))
+							default:
+								res.Warnings = append(res.Warnings, fmt.Sprintf("%s: could not parse the workspace lockfile: %v", wl.Label, err))
+							}
 						}
 						res.Coverage.FilesSkipped++
 						reason := fmt.Sprintf("%s: dependency ranges declared here were not resolved against a lockfile and were not checked", lf.rel)
@@ -335,7 +389,12 @@ func (a *Analyzer) Analyze(ctx context.Context, target model.Target, ac *analyze
 				}
 				// A parser that stopped early read part of the file and none of the rest, and the
 				// dependencies it never reached are unknown rather than absent
-				out, err := lf.parser.parse(data)
+				var out parsed
+				if lf.parser.parseAt != nil {
+					out, err = lf.parser.parseAt(root, lf.rel, data)
+				} else {
+					out, err = lf.parser.parse(data)
+				}
 				if err != nil {
 					res.Coverage.FilesFailed++
 					res.Warnings = append(res.Warnings, fmt.Sprintf("%s: could not parse: %v", lf.rel, err))
