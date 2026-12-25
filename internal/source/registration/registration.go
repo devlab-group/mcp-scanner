@@ -7,6 +7,7 @@ package registration
 
 import (
 	"fmt"
+	"path"
 	"slices"
 	"sort"
 	"strings"
@@ -344,6 +345,69 @@ func Discover(g *graph.Graph) {
 	})
 }
 
+// applyFunctionalOptions reads a tool's name and description from a functional-options
+// descriptor call, mcp.NewTool("status", mcp.WithDescription("..."), ...), into cap
+func applyFunctionalOptions(cap *graph.Capability, text string) bool {
+	name, nameOK, fields := functionalOptionFields(text)
+	if !nameOK && len(fields) == 0 {
+		return false
+	}
+	cap.Form = "factory"
+	if nameOK {
+		cap.Name, cap.NameResolved = name, true
+	}
+	if v, ok := fields["description"]; ok {
+		cap.Description, cap.DescriptionResolved = v, true
+	}
+	if !cap.NameResolved {
+		if v, ok := fields["title"]; ok {
+			cap.Name, cap.NameResolved = v, true
+		}
+	}
+	return true
+}
+
+// toolDescriptorFor returns the NewTool call a registration's name argument holds: the one
+// assignment to that name in the calling function after the previous registration call of the
+// same kind there, or else the one package-level var of that name in the package (Go allows only
+// one). None, or two (an if/else that builds either tool), leaves the name unresolved.
+func toolDescriptorFor(g *graph.Graph, callsByFile map[string][]int, c graph.Call, name string) (string, bool) {
+	f := g.Files[c.File]
+	if f == nil {
+		return "", false
+	}
+	lo := 0
+	if s := g.Symbols[c.Caller]; s != nil && s.File == c.File {
+		lo = s.Line
+	}
+	for _, i := range callsByFile[c.File] {
+		if o := g.Calls[i]; o.Caller == c.Caller && o.CalleeText == c.CalleeText && o.Line > lo && o.Line < c.Line {
+			lo = o.Line
+		}
+	}
+	hit, n := "", 0
+	for _, d := range f.ToolDescriptors {
+		if d.Name == name && !d.Package && d.Line > lo && d.Line < c.Line {
+			hit, n = d.Text, n+1
+		}
+	}
+	if n > 0 {
+		return hit, n == 1
+	}
+	dir := path.Dir(c.File)
+	for p, pf := range g.Files {
+		if path.Dir(p) != dir || pf.Language != f.Language {
+			continue
+		}
+		for _, d := range pf.ToolDescriptors {
+			if d.Name == name && d.Package {
+				hit, n = d.Text, n+1
+			}
+		}
+	}
+	return hit, n == 1
+}
+
 func emitDirect(g *graph.Graph, idx index, callsByFile map[string][]int, kind graph.CapabilityKind, c graph.Call, roles argRoles) {
 	form := "direct"
 	if c.InLoop {
@@ -357,23 +421,32 @@ func emitDirect(g *graph.Graph, idx index, callsByFile map[string][]int, kind gr
 		if lit := factoryReturn(g, idx, roles.Name.Text); lit != nil {
 			cap.Form = "factory"
 			applyLiteral(&cap, lit)
-		} else if name, nameOK, fields := functionalOptionFields(roles.Name.Text); nameOK || len(fields) > 0 {
+		} else {
 			// The factory call did not resolve in-repo - mcp.NewTool lives
 			// in a dependency - but its own text still carries the tool's
 			// name and any With<Role>(...) options, the way
 			// mark3labs/mcp-go and the functional-options convention it
 			// follows build a tool descriptor
-			cap.Form = "factory"
-			if nameOK {
-				cap.Name, cap.NameResolved = name, true
-			}
-			if v, ok := fields["description"]; ok {
-				cap.Description, cap.DescriptionResolved = v, true
-			}
-			if !cap.NameResolved {
-				if v, ok := fields["title"]; ok {
-					cap.Name, cap.NameResolved = v, true
-				}
+			applyFunctionalOptions(&cap, roles.Name.Text)
+		}
+	}
+	// tool := mcp.NewTool("status", mcp.WithDescription(...)); s.AddTool(tool, handler): the name
+	// argument holds that call, so its text names the tool the same way
+	if !cap.NameResolved && roles.Name != nil && !roles.Name.Literal && isIdentifierText(roles.Name.Text) {
+		if text, ok := toolDescriptorFor(g, callsByFile, c, roles.Name.Text); ok {
+			applyFunctionalOptions(&cap, text)
+		}
+	}
+	// server.tool(TOOL_NAME, "description", schema, handler): the first literal was taken for the
+	// name, but the slot before it holds a name that resolves to a string constant - that constant
+	// is the name and the literal the description. Only a resolved constant: x.tool(client,
+	// "send_message") keeps its literal, since client is no name.
+	if pos := positionalArgs(c.Args); !cap.NameResolved && len(pos) > 1 && roles.Name == pos[1] && pos[1].Literal &&
+		!pos[0].Literal && pos[0].HandlerID == "" && isIdentifierText(pos[0].Text) {
+		if v, ok := argValue(g, c.File, pos[0]); ok && v != "" {
+			roles.Name = pos[0]
+			if roles.Desc == nil {
+				roles.Desc = pos[1]
 			}
 		}
 	}
@@ -410,6 +483,16 @@ func emitDirect(g *graph.Graph, idx index, callsByFile map[string][]int, kind gr
 			cap.Handler = roles.Handler.HandlerID
 		} else if id, ok := idx.resolve(roles.Handler.Text); ok {
 			cap.Handler = id
+		}
+	}
+	// server.tool("x", schema, default_tool("x", ctx)): the handler is a call to the project's
+	// own function, and what runs on a call is the function that call returns
+	if cap.Handler == "" {
+		if a, id := factoryHandler(g, idx, c, roles.Handler); id != "" {
+			cap.Handler, cap.HandlerText = id, a.Text
+			if roles.Handler == nil {
+				roles.Handler = a
+			}
 		}
 	}
 	if roles.Desc == nil {
@@ -610,8 +693,31 @@ func argValue(g *graph.Graph, file string, a *graph.Arg) (string, bool) {
 		return a.Value, true
 	}
 	if f := g.Files[file]; f != nil {
-		v, ok := f.Constants[a.Text]
-		return v, ok
+		if v, ok := f.Constants[a.Text]; ok {
+			return v, true
+		}
+		// TOOLS.open with const TOOLS = { open: "open_doc" } in the same file
+		if obj, field, ok := strings.Cut(a.Text, "."); ok && !strings.Contains(field, ".") {
+			if fields := objectLiteralFields(f.ObjectConstants[obj]); fields != nil {
+				if v, ok := literalField(fields, field); ok {
+					return v, true
+				}
+			}
+		}
+	}
+	// a constant another file of the project defines, when exactly one file defines that name:
+	// export const TOOL_X = "x" in names.ts, server.tool(TOOL_X, ...) in server.ts. Only a name
+	// spelled like a constant (TOOL_X, ToolName): a lower-case name here is usually a parameter
+	if isIdentifierText(a.Text) && !strings.Contains(a.Text, ".") && a.Text[0] >= 'A' && a.Text[0] <= 'Z' {
+		found, v := 0, ""
+		for _, f := range g.Files {
+			if cv, ok := f.Constants[a.Text]; ok {
+				found, v = found+1, cv
+			}
+		}
+		if found == 1 {
+			return v, true
+		}
 	}
 	return "", false
 }

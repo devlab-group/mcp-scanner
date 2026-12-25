@@ -115,7 +115,7 @@ func (c *ctx) summaryCandidates(file, calleeText string) []*graph.Symbol {
 	if sym, ok := c.resolveCallee(file, calleeText); ok {
 		return []*graph.Symbol{sym}
 	}
-	ids := c.idx[parser.LastSegment(calleeText)]
+	ids := c.ownLanguage(file, c.idx[parser.LastSegment(calleeText)])
 	if len(ids) < 2 || len(ids) > 6 {
 		return nil
 	}

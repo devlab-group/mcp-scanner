@@ -251,7 +251,10 @@ func classify(g *graph.Graph, fs []model.Finding) ([]model.Finding, int) {
 			// A check on the path comes first, also in a tool whose purpose is the sink: "fetch a
 			// Wikipedia page" that tests the URL against wikipedia.org is limited by that test, and a
 			// person decides whether it holds
-			if guard, line, ok := guardIfHigh(guards, original, f.Evidence[0].Path); ok {
+			// A check whose own pattern closes the path is a fact about the code at any severity: a
+			// MEDIUM argument injection behind an anchored name pattern is as closed as a HIGH one.
+			// Sending an unproven check to review stays a HIGH-only step.
+			if guard, line, ok := guards.before(f.Evidence[0].Path); ok {
 				rv := guards.regexVerdict(f.Category)
 				if guards.closes(rv, f.Evidence[0].Path) {
 					// the check's own pattern closes the path: an anchored allowlist that cannot
@@ -262,6 +265,9 @@ func classify(g *graph.Graph, fs []model.Finding) ([]model.Finding, int) {
 						fmt.Sprintf("before the sink the handler rejects every value that does not match %s (%s, line %d); a matching value cannot carry %s; severity lowered from %s", rv.pattern, guard, line, rv.why, original)
 					break
 				}
+			}
+			if guard, line, ok := guardIfHigh(guards, original, f.Evidence[0].Path); ok {
+				rv := guards.regexVerdict(f.Category)
 				if !rv.ineffective {
 					f.Triage, f.TriageReason = model.TriageNeedsReview,
 						fmt.Sprintf("before the sink the handler checks the value (%s, line %d) and stops when the check fails; whether that check blocks every dangerous value decides between a real issue and noise, and the scanner does not verify it", guard, line)

@@ -44,6 +44,15 @@ type Symbol struct {
 	// reads, kept regardless of whether that value is itself a literal ReturnLiteral could
 	// flatten
 	ReturnText string `json:"return_text,omitempty"`
+
+	// ReturnLine is the line the same returned value starts on, 0 when there is none. A
+	// function that returns a function written inline (`return async (args) => {...}`) returns
+	// the nested function symbol that starts there.
+	ReturnLine int `json:"return_line,omitempty"`
+	// ReturnBinding is, when the returned value is a bare name, the one expression this
+	// function's own body binds that name to (`const fn = build(ctx); return fn` gives
+	// "build(ctx)"); empty when the name is bound more than once or not here
+	ReturnBinding string `json:"return_binding,omitempty"`
 }
 
 // Import is one import/use/require statement, normalized across languages
@@ -124,6 +133,15 @@ type Capability struct {
 	Line int    `json:"line"`
 }
 
+// LocalCall is one assignment of a call's value to a single name: the name, the line, the call's
+// source text, and whether it is a package-level declaration rather than a statement in a function
+type LocalCall struct {
+	Name    string `json:"name"`
+	Line    int    `json:"line"`
+	Text    string `json:"text"`
+	Package bool   `json:"package,omitempty"`
+}
+
 // File is one parsed source file
 type File struct {
 	Path     string   `json:"path"`
@@ -148,6 +166,10 @@ type File struct {
 	// TemplateConstants maps unambiguous top-level JavaScript/TypeScript template-literal
 	// constants that are not fixed strings to their source text: API = `https://${DOMAIN}/v1/`
 	TemplateConstants map[string]string `json:"template_constants,omitempty"`
+	// ToolDescriptors are Go assignments of an mcp-go tool descriptor to one name -
+	// tool := mcp.NewTool("status", mcp.WithDescription(...)) - so a registration that passes the
+	// name, s.AddTool(tool, handler), can read the tool's name and description from that call
+	ToolDescriptors []LocalCall `json:"tool_descriptors,omitempty"`
 }
 
 // Graph is the whole-tree symbol table, call graph and MCP capability list

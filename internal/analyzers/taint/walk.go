@@ -1179,6 +1179,14 @@ func (c *ctx) receiverFromProjectCall(pf *parsedFile, file, recv string) bool {
 	return false
 }
 
+// operatorSetOnly reports a value whose path starts at an environment variable: the operator sets
+// it, not the MCP client. A trace of it that stops at a call the scanner cannot choose a definition
+// for leaves no attacker input unfollowed, so it is not a coverage gap of the analysis; a finding
+// on such a path is reported, and downgraded, all the same.
+func operatorSetOnly(info taintInfo) bool {
+	return len(info.chain) > 0 && info.chain[0].Kind == "source" && sourceClass(info.chain[0].Detail) == sourceEnvironment
+}
+
 // calleeIsParam returns the callee's name when a call is a bare name bound by a parameter of the
 // function holding the call: a callback, whatever its name says
 func calleeIsParam(pf *parsedFile, n *sitter.Node, calleeText string) string {
@@ -1831,6 +1839,24 @@ var augmentedAssignKinds = map[string]bool{
 	"augmented_assignment_expression": true, // JavaScript, TypeScript
 }
 
+// augmentedAssign reports an assignment that combines the target's value with the right-hand side:
+// Python's and JavaScript's own node kinds, and Go's assignment_statement or Java's
+// assignment_expression whose operator is +=, -= and the like rather than = or :=
+func augmentedAssign(n *sitter.Node, src []byte) bool {
+	if augmentedAssignKinds[n.Kind()] {
+		return true
+	}
+	if n.Kind() != "assignment_statement" && n.Kind() != "assignment_expression" {
+		return false
+	}
+	op := n.ChildByFieldName("operator")
+	if op == nil {
+		return false
+	}
+	t := strings.TrimSpace(op.Utf8Text(src))
+	return t != "=" && t != ":="
+}
+
 func (c *ctx) handleAssign(pf *parsedFile, file string, tainted map[string]taintInfo, n *sitter.Node, depth int, conditional bool) {
 	targets := parser.AssignTargets(n, pf.src)
 	if len(targets) == 0 {
@@ -1878,13 +1904,21 @@ func (c *ctx) handleAssign(pf *parsedFile, file string, tainted map[string]taint
 	}
 	// Clear SSRF taint when a fixed prefix closes the URL's host before computed text begins
 	fixedHost := c.urlHostFixed(pf, file, rhs, tainted)
+	if !fixedHost && len(targets) == 1 && !augmentedAssign(n, pf.src) && appendsTo(rhs.Utf8Text(pf.src), targets[0]) && c.queryOpenedBefore(pf, file, n, targets[0]) {
+		// url = url + "&type=" + kind after url = f"{API}/filings/?ticker={t}": the text is in the query
+		fixedHost = true
+	}
 
-	if augmentedAssignKinds[n.Kind()] {
+	if augmentedAssign(n, pf.src) {
 		text := strings.Join(targets, " + ") + " + " + rhs.Utf8Text(pf.src)
 		if info, ok := propagatedTaint(text, tainted); ok {
 			if len(targets) == 1 && !fromMCPInputName(tainted, targets[0]) && c.holdsFixedHostURL(pf, n, targets[0]) {
 				// url = "https://docs.example/latest/"; url += topic: text appended to a URL whose
 				// host is already closed lands in its path
+				info = info.clearFor("ssrf")
+			} else if len(targets) == 1 && c.queryOpenedBefore(pf, file, n, targets[0]) {
+				// url = f"{API}/filings/?ticker={t}"; url += f"&type={kind}": the appended text is in
+				// the query string of a URL on a fixed host
 				info = info.clearFor("ssrf")
 			}
 			setTaint(tainted, targets, info, conditional)
@@ -2297,6 +2331,13 @@ func (c *ctx) handleCall(pf *parsedFile, file string, tainted map[string]taintIn
 	}
 	if fnText, rest, ok := sinkValueArg(pf.adapter.ID, calleeText, args); ok {
 		sinkText, args, receiver, asWritten = fnText, rest, parser.Receiver{}, false
+	}
+	if asWritten {
+		if masked, ok := calleeWithoutRegexLiterals(pf, n, calleeText); ok {
+			// /aborted|fetch failed/.test(msg) is RegExp.prototype.test: the words inside the
+			// pattern are its text and name no call
+			sinkText = sinkCallee(masked)
+		}
 	}
 
 	if argv, argvArgs, ok := matchArgvSink(pf.adapter.ID, sinkText, args); ok {
@@ -2780,8 +2821,8 @@ func (c *ctx) handleCall(pf *parsedFile, file string, tainted map[string]taintIn
 		// input, is a trace that stopped rather than a trace that
 		// finished. resolveByImport already tried the calling file's
 		// imports; nothing else here can choose
-		if len(c.idx[parser.LastSegment(calleeText)]) > 1 {
-			if _, _, found := c.taintedArgOrReceiver(file, receiver, args, tainted, ""); found {
+		if len(c.ownLanguage(file, c.idx[parser.LastSegment(calleeText)])) > 1 {
+			if _, info, found := c.taintedArgOrReceiver(file, receiver, args, tainted, ""); found && !operatorSetOnly(info) {
 				if c.summaryDepth == 0 {
 					c.ambiguousCalls++
 				}
@@ -3027,7 +3068,7 @@ func callsItselfThroughReceiver(calleeText string, sym *graph.Symbol, file strin
 // tie when one candidate is defined in the calling file.
 func (c *ctx) resolveCallee(file, calleeText string) (*graph.Symbol, bool) {
 	name := parser.LastSegment(calleeText)
-	cands := c.idx[name]
+	cands := c.ownLanguage(file, c.idx[name])
 	if len(cands) > 1 {
 		if sym, ok := c.resolveNearby(file, calleeText, cands); ok {
 			return sym, true
@@ -3041,6 +3082,56 @@ func (c *ctx) resolveCallee(file, calleeText string) (*graph.Symbol, bool) {
 		return nil, false
 	}
 	return sym, true
+}
+
+// ownLanguage keeps the definitions a call in file can reach: those in the file's own language,
+// JavaScript and TypeScript counting as one, and Rust code bound to that language (boundTo). A Go
+// call never runs a TypeScript method of the same name, so that method neither makes the call
+// ambiguous nor stands for it. A file of unknown language keeps every candidate.
+func (c *ctx) ownLanguage(file string, ids []graph.SymbolID) []graph.SymbolID {
+	from := c.g.Files[file]
+	if from == nil || from.Language == "" {
+		return ids
+	}
+	fam := languageFamily(from.Language)
+	var out []graph.SymbolID
+	for _, id := range ids {
+		sym := c.g.Symbols[id]
+		if sym == nil {
+			continue
+		}
+		if to := c.g.Files[sym.File]; to == nil || to.Language == "" || languageFamily(to.Language) == fam || boundTo(to, fam) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// languageFamily names the languages whose code can call each other's functions directly
+func languageFamily(lang string) string {
+	if lang == string(language.TypeScript) {
+		return string(language.JavaScript)
+	}
+	return lang
+}
+
+// boundTo reports a Rust file that exports its functions to another language under their own
+// names: PyO3 (use pyo3::...) to Python, napi-rs (use napi... / napi_derive) to Node. Python's
+// fastops.read_any(p) is then the #[pyfunction] read_any of that file.
+func boundTo(f *graph.File, fam string) bool {
+	if f.Language != string(language.Rust) {
+		return false
+	}
+	for _, imp := range f.Imports {
+		root, _, _ := strings.Cut(strings.TrimSpace(imp.Path), "::")
+		switch {
+		case root == "pyo3" && fam == string(language.Python):
+			return true
+		case (root == "napi" || root == "napi_derive") && fam == string(language.JavaScript):
+			return true
+		}
+	}
+	return false
 }
 
 // resolveByImport picks between same-named definitions using what the calling file
@@ -3907,6 +3998,38 @@ func isFunctionLiteralText(text string) bool {
 // trim, and in `expect(fs.rmSync).not.toHaveBeenCalled` it is toHaveBeenCalled. The inner call
 // is its own call node and is matched there. A compiled `(0, child_process.exec)` indirection
 // names the function inside its parentheses, after the last comma.
+// calleeWithoutRegexLiterals returns a JavaScript or TypeScript call's callee as written with every
+// regex literal in it blanked, and whether there was one. maskLiteralText already blanks quoted
+// strings, but a regex literal cannot be told from division by its text; the syntax tree can.
+func calleeWithoutRegexLiterals(pf *parsedFile, call *sitter.Node, calleeText string) (string, bool) {
+	if pf.adapter.ID != language.JavaScript && pf.adapter.ID != language.TypeScript {
+		return "", false
+	}
+	fn := call.ChildByFieldName("function")
+	if fn == nil || fn.Utf8Text(pf.src) != calleeText {
+		return "", false
+	}
+	out := []byte(calleeText)
+	found := false
+	var blank func(n *sitter.Node)
+	blank = func(n *sitter.Node) {
+		if n.Kind() == "regex" {
+			for i := n.StartByte() - fn.StartByte(); i < n.EndByte()-fn.StartByte() && int(i) < len(out); i++ {
+				out[i] = ' '
+			}
+			found = true
+			return
+		}
+		for i := range n.NamedChildCount() {
+			if ch := n.NamedChild(i); ch != nil {
+				blank(ch)
+			}
+		}
+	}
+	blank(fn)
+	return string(out), found
+}
+
 func sinkCallee(text string) string {
 	masked := maskLiteralText(text)
 	i := strings.LastIndexAny(masked, ")]")
@@ -4147,6 +4270,77 @@ func (c *ctx) holdsFixedHostURL(pf *parsedFile, n *sitter.Node, name string) boo
 	if isPlainIdent(rhs) {
 		if v, ok := parser.UnquoteString(lastPlainAssignment(string(pf.src[:n.StartByte()]), rhs)); ok {
 			return fixesURLHost(v)
+		}
+	}
+	return false
+}
+
+// queryOpenedBefore reports whether every plain assignment to name in the function around n, before
+// n, leaves a URL on a fixed host whose query (or fragment) has begun - f"{API}/filings/?ticker={t}",
+// `${API}/search?q=${q}`, "https://api.example.com/items?id=" + id - or is name itself with text
+// appended. Text appended after that lands in the query string, which cannot change the host or
+// the path. At least one assignment must open the query, so a parameter or a value that comes from
+// elsewhere never counts, and one assignment that leaves the URL open is enough to refuse.
+func (c *ctx) queryOpenedBefore(pf *parsedFile, file string, n *sitter.Node, name string) bool {
+	if !isPlainIdent(name) {
+		return false
+	}
+	fn := n.Parent()
+	for fn != nil && !strings.Contains(fn.Kind(), "function") && !strings.Contains(fn.Kind(), "method") && fn.Kind() != "arrow_function" {
+		fn = fn.Parent()
+	}
+	if fn == nil {
+		return false
+	}
+	opened, open := false, false
+	var visit func(a *sitter.Node)
+	visit = func(a *sitter.Node) {
+		if open || a == nil || a.StartByte() >= n.StartByte() {
+			return
+		}
+		if slices.Contains(pf.adapter.Grammar.AssignKinds, a.Kind()) && !augmentedAssign(a, pf.src) {
+			if targets := parser.AssignTargets(a, pf.src); len(targets) == 1 && targets[0] == name {
+				rhs := parser.AssignValue(a, pf.src)
+				switch {
+				case rhs == nil:
+					open = true
+				case appendsTo(unwrapAwait(rhs).Utf8Text(pf.src), name):
+				default:
+					prefix, _ := c.urlPrefix(pf, file, unwrapAwait(rhs))
+					if fixesURLHost(prefix) && queryBegun(prefix) {
+						opened = true
+					} else {
+						open = true
+					}
+				}
+			}
+		}
+		for i := range a.NamedChildCount() {
+			visit(a.NamedChild(i))
+		}
+	}
+	visit(fn)
+	return opened && !open
+}
+
+// queryBegun reports whether a URL prefix whose host fixesURLHost has closed already holds a "?"
+// or "#" after the host: anything appended to it is query or fragment text
+func queryBegun(prefix string) bool {
+	_, rest, _ := strings.Cut(prefix, "://")
+	end := strings.IndexAny(rest, "/?#")
+	return end > 0 && strings.ContainsAny(rest[end:], "?#")
+}
+
+// appendsTo reports whether an expression starts with name and adds text after it: url + "&k=" + k,
+// f"{url}&k={k}", `${url}&k=${k}`
+func appendsTo(text, name string) bool {
+	t := strings.TrimSpace(text)
+	if rest, ok := strings.CutPrefix(t, name); ok {
+		return strings.HasPrefix(strings.TrimSpace(rest), "+")
+	}
+	for _, open := range []string{`f"{`, `f'{`, "`${"} {
+		if strings.HasPrefix(t, open+name+"}") {
+			return true
 		}
 	}
 	return false
