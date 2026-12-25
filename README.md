@@ -199,8 +199,10 @@ Treat exit code 3 as a pipeline failure. It means the scan did not finish.
 - Source-to-sink dataflow across files, in Go, Python, JavaScript, TypeScript,
   Java and Rust
 - Mismatch between what a tool says it does and what its handler reaches
-- Dependency vulnerabilities and package contents, without running install
-  scripts
+- HTTP endpoints that other machines or web pages can call without credentials,
+  including through DNS rebinding
+- Dependency vulnerabilities, read from npm, pnpm and yarn lockfiles among
+  others, and package contents, without running install scripts
 - Optional sandboxed confirmation of static findings
 - Optional model-assisted review that supplements deterministic evidence
 
@@ -235,6 +237,7 @@ its sandbox.
 - [Release notes for v1.1.1](docs/release-notes/v1.1.1.md)
 - [Release notes for v1.2.0](docs/release-notes/v1.2.0.md)
 - [Release notes for v1.3.0](docs/release-notes/v1.3.0.md)
+- [Release notes for v1.4.0](docs/release-notes/v1.4.0.md)
 
 ## Development
 
