@@ -214,6 +214,12 @@ func (c *ctx) captureReturn(pf *parsedFile, file string, n *sitter.Node, tainted
 			// return fmt.Sprintf("SHOW CREATE TABLE %s;", d.QuoteIdentifier(table))
 			info.review = escapedReview(why)
 		}
+		if c.urlHostFixed(pf, file, v, tainted) {
+			// return fmt.Sprintf("https://docs.python.org/3/library/%s.html", name): the value is a
+			// URL whose host the function fixes, the same judgement an assignment or an argument
+			// gets; what the caller still changes is the path on that host
+			info = info.clearFor("ssrf")
+		}
 		if cats, rv, ok := c.exprSummary(pf, file, v, tainted); ok {
 			// return STATE / ("skip." + re.sub(r"[^A-Za-z0-9_-]", "_", sid)), return base + clean(p):
 			// the value is used only through rebuilds or cleared project functions

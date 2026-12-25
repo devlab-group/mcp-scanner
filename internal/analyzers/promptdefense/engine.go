@@ -692,6 +692,11 @@ var (
 	// "successfully" into noise. Real base64 of arbitrary data almost
 	// always mixes letter case.
 	hexDigest = regexp.MustCompile(`^([0-9a-f]+|[0-9A-F]+)$`)
+	// slashWords matches a run of only lowercase letters and slashes - a list joined by slashes
+	// (focused/enabled/disabled/...) or a folder path - which decodes only by accident: a base64
+	// quad of [a-z/] alone comes from 1.5% of printable-ASCII triples, never ten of them in a row
+	// of meaningful text
+	slashWords = regexp.MustCompile(`^[a-z/]+$`)
 )
 
 // findBase64Blobs looks for a long run of base64 alphabet characters that
@@ -704,7 +709,7 @@ func findBase64Blobs(s string) []span {
 		if len(cand)%4 != 0 {
 			continue
 		}
-		if hexDigest.MatchString(strings.TrimRight(cand, "=")) {
+		if trimmed := strings.TrimRight(cand, "="); hexDigest.MatchString(trimmed) || slashWords.MatchString(trimmed) {
 			continue
 		}
 		decoded, err := base64.StdEncoding.DecodeString(cand)
