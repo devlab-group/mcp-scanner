@@ -27,6 +27,9 @@ type Analyzer struct{}
 
 func (*Analyzer) Name() string { return "taint" }
 
+// CPUBound has the scanner count this analyzer's timeout in CPU time
+func (*Analyzer) CPUBound() {}
+
 func (*Analyzer) AppliesTo(kind model.TargetKind) bool {
 	return kind == model.TargetSource || kind == model.TargetPackage
 }
@@ -111,14 +114,10 @@ func (*Analyzer) Analyze(ctx context.Context, target model.Target, ac *analyzer.
 // same finding twice under the same ID. It runs after classification so the kept path is the one
 // that matters most (see better); order follows first emission.
 func dedupeFindings(fs []model.Finding) []model.Finding {
-	type key struct {
-		rule, category, file, tool, title string
-		line                              int
-	}
-	index := make(map[key]int, len(fs))
+	index := make(map[findingKey]int, len(fs))
 	out := fs[:0:0]
 	for _, f := range fs {
-		k := key{f.RuleID, f.Category, f.File, f.Tool, f.Title, f.Line}
+		k := keyOf(f)
 		i, seen := index[k]
 		if !seen {
 			index[k] = len(out)
@@ -130,6 +129,16 @@ func dedupeFindings(fs []model.Finding) []model.Finding {
 		}
 	}
 	return out
+}
+
+// findingKey is what a report keeps one finding for: a sink, however many paths reach it
+type findingKey struct {
+	rule, category, file, tool, title string
+	line                              int
+}
+
+func keyOf(f model.Finding) findingKey {
+	return findingKey{f.RuleID, f.Category, f.File, f.Tool, f.Title, f.Line}
 }
 
 // better picks the path that matters most once paths are classified: the higher severity, then the

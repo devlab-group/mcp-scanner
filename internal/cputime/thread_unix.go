@@ -1,6 +1,6 @@
 //go:build darwin || linux || freebsd || netbsd || openbsd
 
-package parser
+package cputime
 
 import (
 	"time"
@@ -8,10 +8,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// threadCPU is the CPU time the calling OS thread has used. The caller locks its goroutine to the
-// thread, so the difference between two readings is the work this file took, whatever else the
+// Thread is the CPU time the calling OS thread has used. The caller locks its goroutine to the
+// thread, so the difference between two readings is the work done in between, whatever else the
 // machine was doing.
-func threadCPU() (time.Duration, bool) {
+func Thread() (time.Duration, bool) {
 	var ts unix.Timespec
 	if err := unix.ClockGettime(unix.CLOCK_THREAD_CPUTIME_ID, &ts); err != nil {
 		return 0, false

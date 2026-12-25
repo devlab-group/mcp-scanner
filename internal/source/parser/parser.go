@@ -15,6 +15,7 @@ import (
 
 	sitter "github.com/tree-sitter/go-tree-sitter"
 
+	"github.com/devlab-group/mcp-scanner/internal/cputime"
 	"github.com/devlab-group/mcp-scanner/internal/source/graph"
 	"github.com/devlab-group/mcp-scanner/internal/source/language"
 )
@@ -114,7 +115,7 @@ type budget struct {
 }
 
 func newBudget() budget {
-	cpu, ok := threadCPU()
+	cpu, ok := cputime.Thread()
 	now := time.Now()
 	return budget{cpuStart: cpu, cpuOK: ok, start: now, wallEnd: now.Add(wallSafety)}
 }
@@ -124,7 +125,7 @@ func (b budget) spent() bool {
 		return true
 	}
 	if b.cpuOK {
-		if cpu, ok := threadCPU(); ok {
+		if cpu, ok := cputime.Thread(); ok {
 			return cpu-b.cpuStart > parseDeadline
 		}
 	}
@@ -162,7 +163,7 @@ func (b budget) loadFactor() float64 {
 	if !b.cpuOK {
 		return 1
 	}
-	cpu, ok := threadCPU()
+	cpu, ok := cputime.Thread()
 	used := cpu - b.cpuStart
 	if !ok || used < 20*time.Millisecond {
 		return 1
@@ -173,7 +174,7 @@ func (b budget) loadFactor() float64 {
 // cpuLeft is the CPU budget not used yet, or the wall-clock budget left where CPU time is unavailable
 func (b budget) cpuLeft() (time.Duration, bool) {
 	if b.cpuOK {
-		if cpu, ok := threadCPU(); ok {
+		if cpu, ok := cputime.Thread(); ok {
 			return max(parseDeadline-(cpu-b.cpuStart), 0), true
 		}
 	}

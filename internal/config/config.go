@@ -138,7 +138,8 @@ func (d Duration) MarshalYAML() (any, error) { return time.Duration(d).String(),
 func (d Duration) Std() time.Duration        { return time.Duration(d) }
 
 // DefaultAnalyzerTimeout is the per-analyzer limit used when nothing is configured; see
-// scanner.DefaultAnalyzerTimeout for why it sits well above an idle machine's longest run
+// scanner.DefaultAnalyzerTimeout for why it sits well above an idle machine's longest run. Analyzers
+// that only compute count it in CPU time (analyzer.CPUBound).
 const DefaultAnalyzerTimeout = 5 * time.Minute
 
 // Defaults returns the configuration used when nothing is specified

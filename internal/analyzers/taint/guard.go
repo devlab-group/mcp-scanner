@@ -399,7 +399,7 @@ func scanRegionValue(ls []string, from, to int, vars []string, blind func(line, 
 			vars = append(vars, m[1])
 		}
 		for _, v := range vars {
-			if !checks(line, v) || blind != nil && blind(line, v) {
+			if !checks(line, v) || blind != nil && blind(line, v) || cacheHit(ls, n, v) {
 				continue
 			}
 			end := min(n+guardWindow, to-1, len(ls))
@@ -417,6 +417,37 @@ func scanRegionValue(ls []string, from, to int, vars []string, blind func(line, 
 		return weakText, weakLine, weakValue, true
 	}
 	return "", 0, "", false
+}
+
+var (
+	memberTest = regexp.MustCompile(`(!\s*|\bnot\s+)?([A-Za-z_][\w.]*)\s*\.\s*(?:has|containsKey|ContainsKey)\s*\(\s*([A-Za-z_]\w*)\s*\)`)
+	inTest     = regexp.MustCompile(`\bif\s+([A-Za-z_]\w*)\s+in\s+([A-Za-z_][\w.]*)\s*:`)
+)
+
+// cacheHit reports whether line n asks a cache for v and hands the stored answer back:
+//
+//	if (cache.has(key)) return cache.get(key)             if key in cache: return cache[key]
+//
+// What goes on after it is every value the cache does not hold, so nothing was checked.
+func cacheHit(ls []string, n int, v string) bool {
+	store := ""
+	if m := memberTest.FindStringSubmatch(ls[n-1]); m != nil && m[1] == "" && m[3] == v {
+		store = m[2]
+	} else if m := inTest.FindStringSubmatch(ls[n-1]); m != nil && m[1] == v {
+		store = m[2]
+	}
+	if store == "" {
+		return false
+	}
+	for k := n; k <= n+2 && k <= len(ls); k++ {
+		_, after, ok := strings.Cut(ls[k-1], "return ")
+		if !ok {
+			continue
+		}
+		after = strings.Join(strings.Fields(after), "")
+		return strings.Contains(after, store+".get("+v+")") || strings.Contains(after, store+"["+v+"]")
+	}
+	return false
 }
 
 // assignTargets matches the left side of an assignment, one name or several: p = ..., full, err := ...
