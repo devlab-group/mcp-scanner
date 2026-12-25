@@ -139,7 +139,7 @@ func Build(ctx context.Context, root string) (*graph.Graph, model.Coverage, erro
 			}
 			g.Symbols[s.ID] = s
 		}
-		g.Files[f.Path] = &graph.File{Path: f.Path, Language: string(f.Lang), Imports: res.Imports, MaxBytes: f.MaxBytes, Bundle: f.Bundle, BundledPackages: bundled, Constants: res.Constants, ObjectConstants: res.ObjectConstants, TemplateConstants: res.TemplateConstants}
+		g.Files[f.Path] = &graph.File{Path: f.Path, Language: string(f.Lang), Imports: res.Imports, MaxBytes: f.MaxBytes, Bundle: f.Bundle, BundledPackages: bundled, Constants: res.Constants, ObjectConstants: res.ObjectConstants, TemplateConstants: res.TemplateConstants, ToolDescriptors: res.ToolDescriptors}
 		g.Calls = append(g.Calls, res.Calls...)
 	}
 	if changedBundles > 0 {

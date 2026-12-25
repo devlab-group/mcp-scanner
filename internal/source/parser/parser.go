@@ -78,6 +78,8 @@ type FileResult struct {
 	// TemplateConstants holds the source text of unambiguous top-level JavaScript/TypeScript
 	// `const NAME = \`...${x}...\`` template literals that are not fixed strings
 	TemplateConstants map[string]string
+	// ToolDescriptors lists Go assignments of mcp-go's NewTool call to one name (see graph.File)
+	ToolDescriptors []graph.LocalCall
 }
 
 // localSymbol tracks a symbol's byte range so calls and decorators found later
@@ -295,6 +297,7 @@ func ParseFile(ctx context.Context, adapter *language.Adapter, path string, src 
 		res.Constants, res.ObjectConstants, res.TemplateConstants = jsModuleConstants(root, src)
 	case language.Go:
 		res.Constants = goFileConstants(root, src)
+		res.ToolDescriptors = goToolDescriptors(root, src)
 	}
 	// A timed-out query ends like an exhausted one, so check the budget before returning.
 	// Constant extraction does not check the deadline during its walks.
@@ -368,6 +371,7 @@ func buildSymbol(adapter *language.Adapter, node *sitter.Node, kind graph.Symbol
 		ReturnLiteral: returnLiteral(adapter.ID, node, src),
 		ReturnText:    returnText(adapter.ID, node, src),
 	}
+	sym.ReturnLine, sym.ReturnBinding = returnInfo(adapter.ID, node, src)
 	sym.ID = graph.MakeSymbolID(path, name, line)
 
 	if kind == graph.KindMethod {
