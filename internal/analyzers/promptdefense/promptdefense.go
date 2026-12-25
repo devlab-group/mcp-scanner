@@ -84,6 +84,9 @@ func (a *Analyzer) Analyze(ctx context.Context, target model.Target, ac *analyze
 		findings = append(findings, r.evaluate(units)...)
 	}
 	findings = dropSyntheticDuplicates(findings)
+	if target.Kind == model.TargetSource || target.Kind == model.TargetPackage {
+		weighRegistrations(findings, ac.Artifacts)
+	}
 
 	cov := model.Coverage{
 		CapabilitiesDiscovered: discovered,

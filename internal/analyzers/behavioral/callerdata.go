@@ -19,15 +19,22 @@ import (
 
 var (
 	identWord = regexp.MustCompile(`[A-Za-z_$][\w$]*`)
-	// name = ..., const name = ..., name := ..., with open(p) as name:, for name in ...
-	assignLine = regexp.MustCompile(`^\s*(?:(?:const|let|var|final|val)\s+)?([A-Za-z_$][\w$]*(?:\s*,\s*[A-Za-z_$][\w$]*)*)\s*(?::[^=]+?)?\s*:?=\s*([^=].*)$`)
+	// name = ..., const name = ..., let mut name = ..., name := ..., with open(p) as name:, for name in ...
+	assignLine = regexp.MustCompile(`^\s*(?:(?:const|let|var|final|val)\s+(?:mut\s+)?)?([A-Za-z_$][\w$]*(?:\s*,\s*[A-Za-z_$][\w$]*)*)\s*(?::[^=]+?)?\s*:?=\s*([^=].*)$`)
 	withAsLine = regexp.MustCompile(`\bwith\s+(.+?)\s+as\s+([A-Za-z_]\w*)\s*:`)
+	// a change to what a name holds rather than a new value: cmd.append(x), args.push(x),
+	// argv.extend([...]), opts += [x], opts.cwd = x, argv[2] = x, and what a process object is
+	// handed after it is built: cmd.arg(x), cmd.Dir = x, proc.stdin.write(x), proc.communicate(x)
+	mutateLine = regexp.MustCompile(`^\s*([A-Za-z_$][\w$]*)((?:\.[A-Za-z_$][\w$]*|\[[^\]]*\])*?)\s*(?:\.(?:append|push|extend|insert|unshift|add|update|splice|set|concat|arg|args|env|envs|current_dir|write|communicate|send|sendline)\s*\((.*)\)\s*;?\s*$|(?:\+=|\|=)\s*(.+)$|(?:\.[A-Za-z_$][\w$]*|\[[^\]]*\])\s*=\s*([^=].*)$)`)
 	forInLine  = regexp.MustCompile(`^\s*for\s+([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s+in\s+(.+?):\s*$|^\s*for\s*\(\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s+of\s+(.+?)\)`)
 	// the parameter list of an arrow function or function expression on its first line:
 	// async ({ query }) =>, function ({ path }, extra) {
 	sigParams = regexp.MustCompile(`(?:\bfunction\s*\w*\s*|\basync\s*)?\(\s*((?:\{[^}]*\}|[^()])*)\)\s*(?::\s*[^=>{]+)?\s*(?:=>|\{)`)
 	// a read of a file's content: what it returns is data the handler did not write itself
-	fileRead = regexp.MustCompile(`\b(?:open|read_text|read_bytes|readFile|readFileSync|ReadFile|readAsText|load)\s*\(|\.read\s*\(`)
+	// the name a process call's own line assigns its result to: cmd := exec.Command(...),
+	// let mut cmd = Command::new(...), proc = subprocess.Popen(...), const child = execFile(...)
+	procAssign = regexp.MustCompile(`^\s*(?:let\s+(?:mut\s+)?|const\s+|var\s+|val\s+|final\s+|auto\s+)?([A-Za-z_$][\w$]*)\s*(?::[^=]+)?:?=[^=]`)
+	fileRead   = regexp.MustCompile(`\b(?:open|read_text|read_bytes|readFile|readFileSync|ReadFile|readAsText|load)\s*\(|\.read\s*\(`)
 )
 
 // notCallerData are parameters that carry the request's context or the object itself, not what
@@ -139,6 +146,28 @@ type netCall struct {
 	call graph.Call
 }
 
+// unlinkedCred reports whether a call the graph did not link to a project function is handed a
+// credential: where that function sends it is not in the reached set
+func (fl *flow) unlinkedCred() bool {
+	for _, uc := range fl.unlinked {
+		var args []string
+		for _, a := range uc.call.Args {
+			args = append(args, a.Text)
+		}
+		if carriesCredential(strings.Join(args, ", "), fl.cred[uc.sym]) {
+			return true
+		}
+	}
+	return false
+}
+
+// procCall is a process call reached from the handler; chained is a call on the result of one
+// (Command::new("git").arg(x)), which hands the process its arguments but does not start another
+type procCall struct {
+	netCall
+	chained bool
+}
+
 // flow is what the names along the handler's calls say: which names in each reached function hold
 // the caller's data, which hold a credential the server read, the network calls, and whether the
 // handler's own result carries a credential
@@ -148,6 +177,19 @@ type flow struct {
 	net           []netCall
 	returnsCred   bool
 	callerReaches bool // a network call is addressed or fed with the caller's data
+	// proc are the process calls reached from the handler; procCaller is set when one of them is
+	// handed the caller's data
+	proc       []procCall
+	procCaller bool
+	// truncated is set when the walk stopped before it read every reached function: what it did
+	// not read may hand the caller's data on
+	truncated bool
+	// unlinked are calls the graph did not resolve whose name is a function of the project
+	// (crate::text::compare::compare_files(...)), collected when the walk is asked to;
+	// unlinkedCaller is set when one of them is handed the caller's data: what that function runs
+	// is not in the reached set
+	unlinked       []netCall
+	unlinkedCaller bool
 	// names that hold the caller's data but an address starting with a fixed or configured host -
 	// url = f"{API}/items/{name}", a parameter handed one - and names that hold an address the
 	// caller's data may start; a name in both is not settled
@@ -270,6 +312,51 @@ func buildsValue(expr string) bool {
 // walkFlow follows the caller's data and the credentials the server reads along the handler's
 // calls, by names rather than a traced flow
 func walkFlow(g *graph.Graph, handler graph.SymbolID, reached map[graph.SymbolID]bool) *flow {
+	return walkFlowFrom(g, handler, reached, paramNames, false)
+}
+
+// typeWords are names a parameter declaration holds that are types or keywords, not values
+var typeWords = map[string]bool{"str": true, "int": true, "float": true, "bool": true, "bytes": true, "None": true, "True": true,
+	"False": true, "list": true, "dict": true, "tuple": true, "set": true, "Optional": true, "Any": true, "Union": true, "List": true,
+	"Dict": true, "Annotated": true, "String": true, "string": true, "number": true, "boolean": true, "any": true, "void": true,
+	"unknown": true, "object": true, "undefined": true, "null": true, "i32": true, "i64": true, "u32": true, "u64": true, "u8": true,
+	"usize": true, "f32": true, "f64": true, "Vec": true, "Option": true, "Result": true, "Box": true, "Arc": true, "mut": true,
+	"impl": true, "dyn": true, "error": true, "interface": true, "map": true, "func": true, "Integer": true, "Long": true,
+	"Boolean": true, "Double": true, "Object": true, "final": true, "const": true, "readonly": true, "async": true}
+
+// allParamIdents is every name a parameter declaration holds except types and keywords, for a
+// judgement that must not miss the caller's data: Parameters(params): Parameters<P> and
+// #[tool(aggr)] params: P are params, Java's String query is query. A name that is not a value
+// only makes the judgement keep a finding.
+func allParamIdents(params []string) []string {
+	var out []string
+	for _, p := range params {
+		for _, n := range identWord.FindAllString(p, -1) {
+			// a parameter named context or ctx can be the caller's own choice (a Kubernetes
+			// context); only the object itself is never the caller's data
+			if !typeWords[n] && n != "self" && n != "cls" && n != "this" {
+				out = append(out, n)
+			}
+		}
+	}
+	return out
+}
+
+// lastName is the last name of a callee expression: compare_files in crate::text::compare::compare_files
+var lastName = regexp.MustCompile(`([A-Za-z_$][\w$]*)\s*$`)
+
+// walkFlowFrom is walkFlow with the handler's caller data named by names; withUnlinked also
+// collects the calls the graph did not resolve that name a function of the project
+func walkFlowFrom(g *graph.Graph, handler graph.SymbolID, reached map[graph.SymbolID]bool, names func([]string) []string, withUnlinked bool) *flow {
+	var projectNames map[string]bool
+	if withUnlinked {
+		projectNames = map[string]bool{}
+		for _, sym := range g.Symbols {
+			if sym != nil && sym.Name != "" {
+				projectNames[sym.Name] = true
+			}
+		}
+	}
 	fl := &flow{caller: map[graph.SymbolID]map[string]bool{}, cred: map[graph.SymbolID]map[string]bool{},
 		ownAddr: map[graph.SymbolID]map[string]bool{}, otherAddr: map[graph.SymbolID]map[string]bool{}}
 	files := map[string][]string{}
@@ -299,7 +386,7 @@ func walkFlow(g *graph.Graph, handler graph.SymbolID, reached map[graph.SymbolID
 				params = append(params, splitParams(m[1])...)
 			}
 		}
-		for _, n := range paramNames(params) {
+		for _, n := range names(params) {
 			set(fl.caller, handler)[n] = true
 		}
 	}
@@ -369,6 +456,11 @@ func walkFlow(g *graph.Graph, handler graph.SymbolID, reached map[graph.SymbolID
 					}
 				}
 			}
+			if m := mutateLine.FindStringSubmatch(l); m != nil && !notCallerData[m[1]] {
+				if rhs := m[3] + m[4] + m[5]; mentionsAny(rhs, caller) || fileRead.MatchString(rhs) {
+					caller[m[1]] = true
+				}
+			}
 			if id == handler {
 				// return f"key: {key}" hands the credential back; return requests.post(url,
 				// headers={"Authorization": key}).text hands back the response
@@ -383,6 +475,15 @@ func walkFlow(g *graph.Graph, handler graph.SymbolID, reached map[graph.SymbolID
 				args = append(args, a.Text)
 			}
 			text := strings.Join(args, ", ")
+			// a call on the result of a process call - Command::new("git").arg(x),
+			// subprocess.run([...]).stdout.strip() - is not a start of its own: the graph records the
+			// process call too. Its arguments are still what the process is handed.
+			if startsProcess(c.CalleeText) {
+				if k := "p:" + c.File + ":" + strconv.Itoa(c.Line) + ":" + c.CalleeText; !netSeen[k] {
+					netSeen[k] = true
+					fl.proc = append(fl.proc, procCall{netCall: netCall{sym: id, call: c}, chained: strings.Contains(c.CalleeText, "(")})
+				}
+			}
 			if cat, ok := categoryOf(c.CalleeText); ok && cat == catNetwork {
 				if mentionsAny(text, caller) {
 					fl.callerReaches = true
@@ -390,6 +491,14 @@ func walkFlow(g *graph.Graph, handler graph.SymbolID, reached map[graph.SymbolID
 				if k := c.File + ":" + strconv.Itoa(c.Line) + ":" + c.CalleeText; !netSeen[k] {
 					netSeen[k] = true
 					fl.net = append(fl.net, netCall{sym: id, call: c})
+				}
+			}
+			if withUnlinked && c.Callee == "" && len(c.Args) > 0 && !strings.Contains(c.CalleeText, "(") {
+				if m := lastName.FindStringSubmatch(c.CalleeText); m != nil && projectNames[m[1]] {
+					if k := "u:" + c.File + ":" + strconv.Itoa(c.Line) + ":" + c.CalleeText; !netSeen[k] {
+						netSeen[k] = true
+						fl.unlinked = append(fl.unlinked, netCall{sym: id, call: c})
+					}
 				}
 			}
 			// handed to a project function: its parameters carry what was handed
@@ -445,7 +554,34 @@ func walkFlow(g *graph.Graph, handler graph.SymbolID, reached map[graph.SymbolID
 			}
 		}
 	}
-	// a network call is judged with what its function finally knows
+	fl.truncated = len(queue) > 0
+	// a network or process call is judged with what its function finally knows
+	for _, pc := range fl.proc {
+		var args []string
+		for _, a := range pc.call.Args {
+			args = append(args, a.Text)
+		}
+		caller := fl.caller[pc.sym]
+		if mentionsAny(strings.Join(args, ", "), caller) {
+			fl.procCaller = true
+		}
+		// the process object the line keeps, handed the caller's data afterwards (cmd.arg(x),
+		// cmd.Dir = x, proc.stdin.write(x))
+		if ls := lines(pc.call.File); pc.call.Line >= 1 && pc.call.Line <= len(ls) {
+			if m := procAssign.FindStringSubmatch(ls[pc.call.Line-1]); m != nil && caller[m[1]] {
+				fl.procCaller = true
+			}
+		}
+	}
+	for _, uc := range fl.unlinked {
+		var args []string
+		for _, a := range uc.call.Args {
+			args = append(args, a.Text)
+		}
+		if mentionsAny(strings.Join(args, ", "), fl.caller[uc.sym]) {
+			fl.unlinkedCaller = true
+		}
+	}
 	for _, nc := range fl.net {
 		var args []string
 		for _, a := range nc.call.Args {
