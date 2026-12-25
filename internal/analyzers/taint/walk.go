@@ -1533,7 +1533,8 @@ func (c *ctx) recordFileAliases(pf *parsedFile, file string) {
 		case slices.Contains(pf.adapter.Grammar.AssignKinds, n.Kind()):
 			targets := parser.AssignTargets(n, pf.src)
 			rhs := parser.AssignValue(n, pf.src)
-			if tracksRegExps {
+			// re.lastIndex = pos writes a property of the RegExp; it does not bind re to anything else
+			if tracksRegExps && !assignsMember(n) {
 				isRegExp := rhs != nil && len(targets) == 1 && isRegExpValue(pf, rhs)
 				for _, t := range targets {
 					if prev, seen := regexBind[t]; seen && prev != isRegExp {
@@ -1614,6 +1615,20 @@ func isRegExpValue(pf *parsedFile, n *sitter.Node) bool {
 	case "call_expression":
 		fn := n.ChildByFieldName("function")
 		return fn != nil && isRegExpConstructor(fn.Utf8Text(pf.src))
+	}
+	return false
+}
+
+// assignsMember reports whether an assignment writes a property or an element of a value
+// (re.lastIndex = 0, cache[key] = v) rather than binding a name
+func assignsMember(n *sitter.Node) bool {
+	left := n.ChildByFieldName("left")
+	if left == nil {
+		return false
+	}
+	switch left.Kind() {
+	case "member_expression", "subscript_expression":
+		return true
 	}
 	return false
 }
@@ -2285,7 +2300,7 @@ func (c *ctx) handleCall(pf *parsedFile, file string, tainted map[string]taintIn
 		// strong sanitizer upstream may still have cleared it for this
 		// exact category (info.clearedFor) without clearing it for every
 		// category, the same gate the plain-sink branch below applies
-		if category, severity, mult, note, info, found := c.classifyArgv(file, argv.kind, calleeText, c.expandArgvVar(pf, n, argv.kind, argvArgs), tainted); found && !info.clearedFor[category] {
+		if category, severity, mult, note, info, found := c.classifyArgv(file, argv.kind, calleeText, c.expandArgvVar(pf, n, argv.kind, argvArgs), tainted, lookedUpPrograms(pf, n)); found && !info.clearedFor[category] {
 			if info.review == "" && (category == "command_injection" || category == "argument_injection") {
 				// an element the project built through its own quoting function
 				for _, a := range c.expandArgvVar(pf, n, argv.kind, argvArgs) {
@@ -2682,7 +2697,14 @@ func (c *ctx) handleCall(pf *parsedFile, file string, tainted map[string]taintIn
 				// lister, a cache or a map is a lookup, not an HTTP request; matched by name alone
 				info.review = fmt.Sprintf("%s was matched as an HTTP request by its method name only: its receiver does not look like an HTTP client, so it is probably a lookup in a cache, a lister or a map", sinkText)
 			}
-			if sink.text == "fetch" && sink.category == "ssrf" && info.review == "" && fetchOnOtherObject(pf.adapter.ID, sinkText) {
+			if sink.text == "fetch" && sink.category == "ssrf" && info.review == "" && contextReason == "" && fetchOnOtherObject(pf.adapter.ID, sinkText) {
+				// client.channels.fetch(id) of discord.js, imap.fetch(range) of an IMAP client: the
+				// library's own fetch reads a record from its fixed service, not a URL
+				if what := c.nonHTTPFetch(file, sinkText); what != "" {
+					contextReason = fmt.Sprintf("%s was matched as an HTTP request by its method name only: %s", sinkText, what)
+				}
+			}
+			if sink.text == "fetch" && sink.category == "ssrf" && info.review == "" && contextReason == "" && fetchOnOtherObject(pf.adapter.ID, sinkText) {
 				// imap.fetch([uid]), cursor.fetch(n): a method named fetch on an object that is not the
 				// global fetch API - matched by name alone
 				info.review = fmt.Sprintf("%s was matched as an HTTP request by its method name only: its receiver is not the global fetch, so it may be another API's fetch (a mail client, a database cursor, a git remote)", sinkText)
@@ -4377,10 +4399,11 @@ func (c *ctx) zodScalarParams(capRec graph.Capability) map[string]bool {
 			continue
 		}
 		for _, a := range call.Args {
-			if !strings.Contains(a.Text, "z.") || !strings.HasPrefix(strings.TrimSpace(a.Text), "{") {
+			text := strings.TrimSpace(parser.StripJSComments(a.Text)) // a comment is no entry
+			if !strings.Contains(text, "z.") || !strings.HasPrefix(text, "{") {
 				continue
 			}
-			entries := parser.SplitTopLevelSep(strings.TrimSpace(a.Text)[1:], ',')
+			entries := parser.SplitTopLevelSep(text[1:], ',')
 			for _, entry := range entries {
 				// registerTool(name, { description, inputSchema: { ... } }, handler)
 				if m := zodInputSchema.FindStringSubmatch(entry); m != nil {

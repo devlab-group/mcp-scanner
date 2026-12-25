@@ -32,12 +32,13 @@ def search(query: str, regex: bool = False) -> str:
     if not regex:
         args.append("-F")
     args += ["--", query, "/notes"]`, "", ""},
-		// the program is a variable here (shutil.which), so a finding stays at HIGH; what matters
-		// is that a "--" on one branch does not clear it
+		// shutil.which("rg") can only start ripgrep, so the program is known; what matters is that
+		// a "--" on one branch does not clear the value. It stands right after an option that may
+		// take it as its value, so it is not raised to HIGH
 		{"-- only on one branch", `    args = [rg, "--files-with-matches"]
     if not regex:
         args += ["--"]
-    args += [query, "/notes"]`, "command_injection", model.SeverityHigh},
+    args += [query, "/notes"]`, "argument_injection", model.SeverityMedium},
 		{"tool argument as the program", `    args = [query, "--version"]`, "command_injection", model.SeverityHigh},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

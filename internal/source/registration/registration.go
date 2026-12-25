@@ -256,7 +256,7 @@ func Discover(g *graph.Graph) {
 		if _, _, ok := decoratorCall(c, mcpTree); ok {
 			continue
 		}
-		reqHandlers.addCall(g, idx, c)
+		reqHandlers.addCall(g, idx, callsByFile, c)
 		kind, ok := classifyCall(c, mcpTree, callsLocalHelper(g, idx, c))
 		if !ok {
 			continue

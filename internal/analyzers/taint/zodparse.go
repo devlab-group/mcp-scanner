@@ -228,10 +228,11 @@ func (c *ctx) zodPatternParams(capRec graph.Capability) map[string][]string {
 			continue
 		}
 		for _, a := range call.Args {
-			if !strings.Contains(a.Text, "z.") || !strings.HasPrefix(strings.TrimSpace(a.Text), "{") {
+			text := strings.TrimSpace(parser.StripJSComments(a.Text)) // a comment is no entry
+			if !strings.Contains(text, "z.") || !strings.HasPrefix(text, "{") {
 				continue
 			}
-			entries := parser.SplitTopLevelSep(strings.TrimSpace(a.Text)[1:], ',')
+			entries := parser.SplitTopLevelSep(text[1:], ',')
 			for _, entry := range entries {
 				if m := zodInputSchema.FindStringSubmatch(entry); m != nil {
 					entries = append(entries, parser.SplitTopLevelSep(m[1], ',')...)
@@ -242,7 +243,7 @@ func (c *ctx) zodPatternParams(capRec graph.Capability) map[string][]string {
 				if m == nil || strings.Trim(m[3], "iu") != "" {
 					continue
 				}
-				if len(regexp.MustCompile(`(?:^|[{,\s])["']?`+regexp.QuoteMeta(m[1])+`["']?\s*:`).FindAllStringIndex(a.Text, -1)) > 1 {
+				if len(regexp.MustCompile(`(?:^|[{,\s])["']?`+regexp.QuoteMeta(m[1])+`["']?\s*:`).FindAllStringIndex(text, -1)) > 1 {
 					// the same key also names a nested field ({ id: ..., opts: z.object({ id }) }):
 					// which binding the handler's name is cannot be told from the key, so no clearing
 					continue

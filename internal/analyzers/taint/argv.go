@@ -15,13 +15,15 @@ import (
 // classifyArgv distinguishes tainted program names, shell execution, and
 // separate arguments. Unknown programs or option bags stay conservative at
 // reduced confidence. A literal "--" protects later non-shell arguments.
-func (c *ctx) classifyArgv(file string, kind argvKind, chain string, args []graph.Arg, tainted map[string]taintInfo) (category string, severity model.Severity, mult float64, note string, hit taintInfo, ok bool) {
+// programs maps a variable of the enclosing function to the one literal program a PATH lookup
+// filled it with (see lookedUpPrograms).
+func (c *ctx) classifyArgv(file string, kind argvKind, chain string, args []graph.Arg, tainted map[string]taintInfo, programs map[string]string) (category string, severity model.Severity, mult float64, note string, hit taintInfo, ok bool) {
 	if kind == argvRustArg {
 		// Command::new("markitdown").arg(source): when this call's own receiver chain starts at
 		// Command::new with a literal program, the whole argv is readable here and is classified
 		// like any other argv
 		if argv, found := rustBuilderArgv(chain, args); found {
-			return c.classifyArgv(file, argvGo, "", argv, tainted)
+			return c.classifyArgv(file, argvGo, "", argv, tainted, programs)
 		}
 		// The program that started this builder chain is a different call
 		// node and is not visible from here
@@ -41,6 +43,9 @@ func (c *ctx) classifyArgv(file string, kind argvKind, chain string, args []grap
 	// written out at the call site, so rest holds the array itself rather
 	// than its elements. What is in it cannot be read here.
 	opaqueArgv := false
+	// Set when the argv is a list written out here (or one expandArgvVar read from the function),
+	// so program is its first element, not a variable holding the whole argv
+	fromList := false
 
 	if kind == argvPython {
 		if elems := bracketedListElements(program.Text); elems != nil {
@@ -48,6 +53,7 @@ func (c *ctx) classifyArgv(file string, kind argvKind, chain string, args []grap
 				return "", "", 0, "", taintInfo{}, false
 			}
 			program, rest = elems[0], elems[1:]
+			fromList = true
 		}
 		if hasShellTrue(args) {
 			all := append([]graph.Arg{program}, rest...)
@@ -102,6 +108,13 @@ func (c *ctx) classifyArgv(file string, kind argvKind, chain string, args []grap
 			}
 		}
 	}
+	if !program.Literal {
+		// rg = shutil.which("rg"); subprocess.run([rg, ...]): the lookup returns that program's
+		// path or nothing, so the variable can only start that program
+		if v, ok := programs[strings.TrimSpace(program.Text)]; ok {
+			program = graph.Arg{Text: program.Text, Literal: true, Value: v}
+		}
+	}
 
 	if info, found := mentionsAny(program.Text, tainted, ""); found {
 		if spread := strings.TrimLeft(strings.TrimSpace(program.Text), "*."); spread != strings.TrimSpace(program.Text) && isPlainIdent(spread) {
@@ -111,7 +124,7 @@ func (c *ctx) classifyArgv(file string, kind argvKind, chain string, args []grap
 			return "command_injection", model.SeverityHigh, 0.6,
 				"the argv list is not written out at this call site; treated conservatively", info, true
 		}
-		if kind == argvPython && !program.Literal && isPlainIdent(strings.TrimSpace(program.Text)) && !strings.HasPrefix(strings.TrimSpace(program.Text), "[") {
+		if kind == argvPython && !fromList && !program.Literal && isPlainIdent(strings.TrimSpace(program.Text)) && !strings.HasPrefix(strings.TrimSpace(program.Text), "[") {
 			// subprocess.run(args) with args built where it could not be read: the tainted
 			// value is somewhere in the list - the program, an option or a plain argument -
 			// and which decides the issue
@@ -210,12 +223,114 @@ func (c *ctx) classifyArgv(file string, kind argvKind, chain string, args []grap
 				"the program name was not statically resolvable, so it could not be ruled out as a shell asked to run an inline command",
 				info, true
 		}
+		if effect, ok := optionRunners[programBasename(program.Value)]; ok {
+			if free, found := freeTaintedPositional(rest, tainted); found {
+				return "argument_injection", model.SeverityHigh, 1,
+					fmt.Sprintf("the tainted value is a separate argument to %q with no \"--\" before it, so a value beginning with \"-\" is read as an option, and for this program one option is enough to run a command: %s", program.Value, effect),
+					free, true
+			}
+		}
 		return "argument_injection", model.SeverityMedium, 1,
 			fmt.Sprintf("the tainted value becomes a separate argument to %q, classified as argument injection rather than shell-interpreted text because %q is recognized as a non-shell program - not because shell metacharacters are inherently harmless in this position; a value beginning with \"-\" can still change the command's behavior", program.Value, program.Value),
 			info, true
 	}
 	return "", "", 0, "", taintInfo{}, false
 }
+
+// optionRunners are programs for which a single argument beginning with "-" runs another
+// program, so an option smuggled into a free positional argument does what a command injection
+// does. Each entry names the option and its effect for the finding's text. Programs whose such
+// options only work in some modes (tar: --to-command on extraction, a compression program that
+// conflicts with -z) are left out and keep the MEDIUM result.
+var optionRunners = map[string]string{
+	"rg":     "--pre=<program> makes ripgrep run that program on every file it searches",
+	"rsync":  "-e/--rsh=<command> makes rsync run that command as its shell to a remote host",
+	"git":    "--upload-pack=<command> (clone, fetch, ls-remote) or -O<command> (grep) makes git run that command",
+	"scp":    "-oProxyCommand=<command> makes scp run that command to connect",
+	"sftp":   "-oProxyCommand=<command> makes sftp run that command to connect",
+	"pandoc": "--filter=<program> makes pandoc run that program on the document",
+}
+
+// freeTaintedPositional returns the taint of the first tainted element of rest that a program
+// would read as an option if it began with "-": not the value of the literal option right before
+// it ("-e", pattern), and not an element that itself starts with a literal option text
+// ("--glob=" + g), whose tainted part can only be that option's value
+func freeTaintedPositional(rest []graph.Arg, tainted map[string]taintInfo) (taintInfo, bool) {
+	for i, a := range rest {
+		info, ok := mentionsAny(a.Text, tainted, "")
+		if !ok || startsWithLiteralDash(a.Text) {
+			continue
+		}
+		if i > 0 && rest[i-1].Literal && takesValue(rest[i-1].Value) {
+			continue
+		}
+		return info, true
+	}
+	return taintInfo{}, false
+}
+
+// takesValue reports whether a literal argv element is an option that may take the next element
+// as its value. Which options take one is the program's own grammar, so any option without an
+// attached "=value" counts; "--" is cut off before this is asked.
+func takesValue(v string) bool {
+	return len(v) > 1 && strings.HasPrefix(v, "-") && !strings.Contains(v, "=")
+}
+
+// startsWithLiteralDash reports whether an argv element's source text opens with a string
+// literal that begins with "-": f"--glob={g}", "-o" + out, `--name=${n}`
+func startsWithLiteralDash(text string) bool {
+	t := strings.TrimLeft(strings.TrimSpace(text), "fFrRbBuU")
+	return len(t) > 1 && strings.ContainsRune("\"'`", rune(t[0])) && t[1] == '-'
+}
+
+// lookupProgramCall is a PATH lookup of one literal program name: Python shutil.which("rg"), Go
+// exec.LookPath("rg"), Node's which package (which.sync("rg"), await which("rg")). The result is
+// that program's path or nothing.
+var lookupProgramCall = regexp.MustCompile(`^(?:await\s+)?(?:shutil\.which|exec\.LookPath|which\.sync|which)\(\s*(?:"([^"\\]*)"|'([^'\\]*)')\s*[,)]`)
+
+// lookedUpPrograms maps each variable of the function around call that is only ever assigned
+// a PATH lookup of one literal program name before the call (rg = shutil.which("rg"),
+// rg, err := exec.LookPath("rg"), const git = which.sync("git")) to that name. A variable with
+// any other assignment, or lookups of different names, is left out.
+func lookedUpPrograms(pf *parsedFile, call *sitter.Node) map[string]string {
+	fn := enclosingFunctionNode(call)
+	if fn == nil || call.StartByte() <= fn.StartByte() {
+		return nil
+	}
+	body := string(pf.src[fn.StartByte():call.StartByte()])
+	if !strings.Contains(body, "which") && !strings.Contains(body, "LookPath") {
+		return nil
+	}
+	out := map[string]string{}
+	bad := map[string]bool{}
+	for _, m := range assignmentLine.FindAllStringSubmatch(body, -1) {
+		name, rhs := m[1], strings.TrimSpace(m[2])
+		lm := lookupProgramCall.FindStringSubmatch(rhs)
+		prog := ""
+		if lm != nil {
+			prog = lm[1] + lm[2]
+		}
+		switch {
+		case prog == "" || bad[name]:
+			bad[name] = true
+			delete(out, name)
+		case out[name] != "" && out[name] != prog:
+			bad[name] = true
+			delete(out, name)
+		default:
+			out[name] = prog
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// assignmentLine is one plain assignment of a single name, with or without a declaration
+// keyword, and with an optional second Go result (rg, err := ...). Comparisons (==), augmented
+// assignments (+=) and destructuring are not matched.
+var assignmentLine = regexp.MustCompile(`(?m)^[ \t]*(?:(?:const|let|var)[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)(?:[ \t]*,[ \t]*[A-Za-z_][A-Za-z0-9_]*)?[ \t]*(?::=|=)[ \t]*([^=\n][^\n]*)$`)
 
 // rustCommandNew matches a builder chain that starts at Command::new with a literal program:
 // Command::new("git"), std::process::Command::new("git"), tokio::process::Command::new("git")
