@@ -21,7 +21,7 @@ in cmd/mcp-scanner checks the Go module entries against the release targets
 and the standard library entry against go.mod.
 
 ==============================================================================
-Go standard library and runtime go1.26.11
+Go standard library and runtime go1.26.12
 License: BSD-3-Clause
 ==============================================================================
 
