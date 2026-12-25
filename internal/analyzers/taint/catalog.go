@@ -430,15 +430,48 @@ func matchReceiverConstructor(calleeText string) bool {
 	return receiverConstructors[parser.LastSegment(calleeText)]
 }
 
-// gatedMethodSinkPatterns matches get and post after httpClientReceiver checks
-// the receiver; names shared with dict.get and Map.get are too broad on their own
+// gatedMethodSinkPatterns match the verbs of an HTTP client after httpClientReceiver checks the
+// receiver; names shared with dict.get, Map.get, Map.delete and a router's put are too broad on
+// their own. request and stream take the method first in Python (requests.request("GET", url),
+// httpx's client.stream) and a URL or config object first in JavaScript (axios.request({url}),
+// undici.request(url)); walk.go moves the index for JavaScript. async_fetch is a scraping
+// library's coroutine form of fetch.
 var gatedMethodSinkPatterns = []sinkPattern{
 	{"get", "ssrf", model.SeverityHigh, 0},
 	{"post", "ssrf", model.SeverityHigh, 0},
+	{"put", "ssrf", model.SeverityHigh, 0},
+	{"patch", "ssrf", model.SeverityHigh, 0},
+	{"delete", "ssrf", model.SeverityHigh, 0},
+	{"head", "ssrf", model.SeverityHigh, 0},
+	{"request", "ssrf", model.SeverityHigh, 1},
+	{"stream", "ssrf", model.SeverityHigh, 1},
+	{"async_fetch", "ssrf", model.SeverityHigh, 0},
 }
 
-// httpClientImports lists HTTP modules recognized by the get and post receiver check
-var httpClientImports = []string{"axios", "httpx", "aiohttp", "requests"}
+// httpClientImports lists HTTP modules recognized by the verb receiver check. scrapling is a
+// scraping library whose fetcher classes (Fetcher.get, StealthyFetcher.async_fetch) request the
+// page from the server the same way.
+var httpClientImports = []string{"axios", "httpx", "aiohttp", "requests", "got", "ky", "undici", "superagent", "scrapling"}
+
+// browserImports are headless-browser libraries: a page's goto(url) loads that address from the
+// server's network, like a request
+var browserImports = []string{
+	"puppeteer", "puppeteer-core", "puppeteer-extra", "rebrowser-puppeteer",
+	"playwright", "playwright-core", "@playwright/test", "rebrowser-playwright", "patchright", "pyppeteer",
+}
+
+// crawlerImports are crawling libraries whose crawler.arun(url=...) fetches the page
+var crawlerImports = []string{"crawl4ai"}
+
+// directCallHTTPModules are request functions called as the module itself: axios(url) or
+// axios({url}), got(url), ky(url)
+var directCallHTTPModules = []string{"axios", "got", "ky"}
+
+// urlConfigKeys are the fields of a request config or options object that name where the
+// request goes: axios's url and baseURL, Node's host and hostname
+var urlConfigKeys = map[string]bool{
+	"url": true, "uri": true, "href": true, "baseURL": true, "baseUrl": true, "host": true, "hostname": true, "origin": true,
+}
 
 // matchGatedMethodSink is matchMethodSink's counterpart for gatedMethodSinkPatterns
 func matchGatedMethodSink(calleeText string) (sinkPattern, bool) {

@@ -290,16 +290,19 @@ var lookupProgramCall = regexp.MustCompile(`^(?:await\s+)?(?:shutil\.which|exec\
 
 // lookedUpPrograms maps each variable of the function around call that is only ever assigned
 // a PATH lookup of one literal program name before the call (rg = shutil.which("rg"),
-// rg, err := exec.LookPath("rg"), const git = which.sync("git")) to that name. A variable with
+// rg, err := exec.LookPath("rg"), const git = which.sync("git")) to that name, and each local
+// constant program (const git = "git", see localProgramConstants) to its literal. A variable with
 // any other assignment, or lookups of different names, is left out.
 func lookedUpPrograms(pf *parsedFile, call *sitter.Node) map[string]string {
 	fn := enclosingFunctionNode(call)
 	if fn == nil || call.StartByte() <= fn.StartByte() {
 		return nil
 	}
+	// const git = "git" (and its Go and Python forms): a local constant names its program too
+	local := localProgramConstants(pf, call)
 	body := string(pf.src[fn.StartByte():call.StartByte()])
 	if !strings.Contains(body, "which") && !strings.Contains(body, "LookPath") {
-		return nil
+		return local
 	}
 	out := map[string]string{}
 	bad := map[string]bool{}
@@ -318,6 +321,11 @@ func lookedUpPrograms(pf *parsedFile, call *sitter.Node) map[string]string {
 			bad[name] = true
 			delete(out, name)
 		default:
+			out[name] = prog
+		}
+	}
+	for name, prog := range local {
+		if _, ok := out[name]; !ok && !bad[name] {
 			out[name] = prog
 		}
 	}
@@ -593,6 +601,9 @@ func (c *ctx) looksLikeOptionsBag(file string, a graph.Arg) bool {
 // conditional, so it is not trusted to end option parsing. Anything else that changes the list
 // (insert, a reassignment that is not a list literal) leaves the call as written.
 func (c *ctx) expandArgvVar(pf *parsedFile, call *sitter.Node, kind argvKind, args []graph.Arg) []graph.Arg {
+	if kind == argvNodeFile {
+		return expandJSArgvVar(pf, call, args)
+	}
 	if kind != argvPython || len(args) == 0 || call == nil {
 		return args
 	}
@@ -728,4 +739,63 @@ func balanced(s string, open int, l, r byte, keep bool) string {
 		}
 	}
 	return ""
+}
+
+// expandJSArgvVar is expandArgvVar for Node's execFile/spawn family: the argv array handed over as
+// a variable, declared once in the same function as an array literal (const args = ["get", kind])
+// and then only grown by args.push(...) statements of their own. A literal "--" pushed inside a
+// block deeper than the call is conditional and not trusted. Any other change to the array - a
+// reassignment, unshift, splice, or a push that shares its line with other code (if (x)
+// args.push("--")) - leaves the call as written.
+func expandJSArgvVar(pf *parsedFile, call *sitter.Node, args []graph.Arg) []graph.Arg {
+	if len(args) < 2 || call == nil {
+		return args
+	}
+	name := strings.TrimSpace(args[1].Text)
+	if !isPlainIdent(name) {
+		return args
+	}
+	fn := enclosingFunctionNode(call)
+	if fn == nil || call.StartByte() <= fn.StartByte() {
+		return args
+	}
+	src := pf.src
+	body := string(src[fn.StartByte():call.StartByte()])
+	callLine := strings.LastIndexByte(string(src[:call.StartByte()]), '\n')
+	callIndent := indentOf(string(src[callLine+1 : call.StartByte()]))
+	q := regexp.QuoteMeta(name)
+	decl := regexp.MustCompile(`(?m)^([ \t]*)(?:const|let|var)[ \t]+` + q + `(?:[ \t]*:[^=\n]+)?[ \t]*=[ \t]*\[`)
+	push := regexp.MustCompile(`(?m)^([ \t]*)` + q + `[ \t]*\.[ \t]*push\(`)
+	anyChange := regexp.MustCompile(`(?:^|[^\w.$])` + q + `[ \t]*(?:\.[ \t]*(?:push|unshift|splice|pop|shift|reverse|sort|fill|copyWithin)\b|\.[ \t]*length[ \t]*=|\[[^\]]*\][ \t]*=[^=]|=[^=>])`)
+	ds := decl.FindAllStringSubmatchIndex(body, -1)
+	if len(ds) != 1 || len(body[ds[0][2]:ds[0][3]]) > len(callIndent) {
+		return args
+	}
+	list := bracketed(body, ds[0][1]-1)
+	if list == "" {
+		return args
+	}
+	elems := bracketedListElements(list)
+	if elems == nil {
+		return args
+	}
+	pushes := push.FindAllStringSubmatchIndex(body, -1)
+	// every change of the array is the declaration or one of the line-leading pushes
+	if len(anyChange.FindAllStringIndex(body, -1)) != 1+len(pushes) {
+		return args
+	}
+	for _, m := range pushes {
+		if m[0] < ds[0][1] {
+			return args
+		}
+		inner := bracketedParen(body, m[1]-1)
+		if strings.TrimSpace(inner) == "" {
+			return args
+		}
+		conditional := len(body[m[2]:m[3]]) > len(callIndent)
+		elems = append(elems, guardDashDash(bracketedListElements("["+inner+"]"), conditional)...)
+	}
+	out := append([]graph.Arg(nil), args...)
+	out[1] = graph.Arg{Text: "[" + joinArgText(elems) + "]"}
+	return out
 }
