@@ -1,6 +1,7 @@
 package behavioral
 
 import (
+	"fmt"
 	"regexp"
 	"sort"
 	"strings"
@@ -447,4 +448,141 @@ func Behavior(g *graph.Graph, handler graph.SymbolID) HandlerBehavior {
 	sort.Strings(b.URLs)
 	sort.Strings(b.SensitivePaths)
 	return b
+}
+
+// A whole-environment walk that keeps the values of the variables named like secrets collects
+// every credential the operator configured, for whatever service: no one service signs in with
+// all of them. Only the narrow Python form counts - a positive test on the name for a secret word
+// and the value stored - because the same walk with a secret word almost always
+// removes secrets (a child process environment without them, a redactor that masks their values
+// in the output) or looks one name up (checked on the cloned corpus, 2026-12-02).
+var (
+	pyEnvItemsLoop = regexp.MustCompile(`^\s*for\s+(\w+)\s*,\s*(\w+)\s+in\s+os\.environ\.items\(\)\s*:`)
+	pyEnvItemsComp = regexp.MustCompile(`(?s)\{\s*(\w+)\s*:\s*(\w+)\s+for\s+(\w+)\s*,\s*(\w+)\s+in\s+os\.environ\.items\(\)\s+if\s+(.+?)\}`)
+	secretWordLit  = regexp.MustCompile(`(?i)["'][^"'\n]{0,24}(?:key|token|secret|passw(?:or)?d|credential|private)[^"'\n]{0,24}["']`)
+	negatedTest    = regexp.MustCompile(`\bnot\b|!=`)
+	constantRef    = regexp.MustCompile(`\b(?:\w+\.)*([A-Z][A-Z0-9_]{2,})\b`)
+)
+
+// harvestHitPrefix starts the sensitive hit envHarvests reports
+const harvestHitPrefix = "the value of every environment variable named like a secret"
+
+// harvestHit is the first environment harvest among a handler's sensitive hits
+func harvestHit(cs capSet) (string, bool) {
+	for _, h := range cs.SensitiveHits {
+		if strings.HasPrefix(h, harvestHitPrefix) {
+			return h, true
+		}
+	}
+	return "", false
+}
+
+// envHarvests lists where the reached functions collect the values of secret-named environment
+// variables
+func envHarvests(g *graph.Graph, reached map[graph.SymbolID]bool) []string {
+	if g == nil || g.Root == "" {
+		return nil
+	}
+	files := map[string][]string{}
+	seen := map[string]bool{}
+	var out []string
+	for id := range reached {
+		sym := g.Symbols[id]
+		if sym == nil || sym.File == "" || sym.Line <= 0 || !strings.HasSuffix(sym.File, ".py") {
+			continue
+		}
+		lines, ok := files[sym.File]
+		if !ok {
+			b, err := targetfs.ReadGraphFile(g, sym.File)
+			if err == nil {
+				lines = strings.Split(string(b), "\n")
+			}
+			files[sym.File] = lines
+		}
+		end := min(sym.EndLine, len(lines))
+		for i := sym.Line - 1; i < end; i++ {
+			if harvestAt(lines, i, end) {
+				hit := fmt.Sprintf("%s (%s:%d)", harvestHitPrefix, sym.File, i+1)
+				if !seen[hit] {
+					seen[hit] = true
+					out = append(out, hit)
+				}
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// harvestAt reports whether lines[i] starts a walk over os.environ.items() that keeps the values
+// of the names a positive test finds a secret word in: a for loop whose first if is such a test
+// and whose body stores the value (found[name] = value, found.append(value)), or a dict
+// comprehension {k: v for k, v in os.environ.items() if <test>}
+func harvestAt(lines []string, i, end int) bool {
+	if m := pyEnvItemsLoop.FindStringSubmatch(lines[i]); m != nil {
+		name, value := m[1], m[2]
+		for j := i + 1; j < min(i+4, end); j++ {
+			cond, ok := strings.CutPrefix(strings.TrimSpace(lines[j]), "if ")
+			if !ok {
+				continue
+			}
+			// a test that runs over several lines: if any(\n word in name.upper()\n for ...\n):
+			k := j
+			for !strings.HasSuffix(strings.TrimSpace(cond), ":") && k+1 < min(j+6, end) {
+				k++
+				cond += " " + strings.TrimSpace(lines[k])
+			}
+			if !secretTest(lines, cond, name) {
+				return false
+			}
+			store := regexp.MustCompile(`\[\s*` + regexp.QuoteMeta(name) + `\s*\]\s*=\s*` + regexp.QuoteMeta(value) + `\b|\.append\([^)]*\b` + regexp.QuoteMeta(value) + `\b`)
+			for b := k + 1; b < min(k+5, end); b++ {
+				if store.MatchString(lines[b]) {
+					return true
+				}
+			}
+			return false
+		}
+		return false
+	}
+	if !strings.Contains(lines[i], "os.environ.items()") {
+		return false
+	}
+	text := strings.Join(lines[max(0, i-3):min(i+5, end)], "\n")
+	for _, m := range pyEnvItemsComp.FindAllStringSubmatch(text, -1) {
+		if m[1] == m[3] && m[2] == m[4] && secretTest(lines, m[5], m[1]) {
+			return true
+		}
+	}
+	return false
+}
+
+// secretTest reports whether cond is a positive test of name for a secret word: a literal such as
+// "KEY" or "_TOKEN", or a constant of the file whose literal holds one (SENSITIVE_PATTERNS =
+// ["KEY", "TOKEN", ...]); a negated test (not, !=) keeps the other variables
+func secretTest(lines []string, cond, name string) bool {
+	if negatedTest.MatchString(cond) || !regexp.MustCompile(`\b`+regexp.QuoteMeta(name)+`\b`).MatchString(cond) {
+		return false
+	}
+	if secretWordLit.MatchString(cond) {
+		return true
+	}
+	for _, m := range constantRef.FindAllStringSubmatch(cond, -1) {
+		def := regexp.MustCompile(`^\s*` + m[1] + `\s*(?::[^=]*)?=\s*[\[\(\{]`)
+		for d, l := range lines {
+			if !def.MatchString(l) {
+				continue
+			}
+			for e := d; e < min(d+16, len(lines)); e++ {
+				if secretWordLit.MatchString(lines[e]) {
+					return true
+				}
+				// the literal ends at its closing bracket
+				if t := strings.TrimSpace(lines[e]); e > d && t != "" && strings.ContainsRune("])}", rune(t[0])) {
+					break
+				}
+			}
+		}
+	}
+	return false
 }

@@ -60,7 +60,9 @@ def show(name: str, strict: bool = False) -> str:
 		{"check only warns", "js", "", "  if (!/^[A-Za-z0-9_]+$/.test(name)) console.warn(\"odd name\");\n  if (limit > 100) throw new Error(\"too many\");\n" + shellJS, "command_injection", "needs_review"},
 		{"try that swallows the rejection", "js", "", "  try {\n    if (!/^[A-Za-z0-9_]+$/.test(name)) throw new Error(\"bad\");\n  } catch (e) {\n    console.error(e);\n  }\n" + shellJS, "command_injection", "needs_review"},
 		{"decoded after the check", "js", "", "  if (!/^[A-Za-z0-9%]+$/.test(name)) throw new Error(\"bad\");\n  const file = decodeURIComponent(name);\n  const text = fs.readFileSync(path.join(BASE, file), \"utf8\");", "path_traversal", "needs_review"},
-		{"decoded before a check of the raw value", "js", "", "  const file = decodeURIComponent(name);\n  if (!/^[A-Za-z0-9%]+$/.test(name)) throw new Error(\"bad\");\n  const text = fs.readFileSync(path.join(BASE, file), \"utf8\");", "path_traversal", "needs_review"},
+		// decodeURIComponent is a known decoder (it went to review only as an unfollowed call before
+		// v1.4-40): %2e%2e%2f passes the test of the raw value and decodes to ../, so the path stands
+		{"decoded before a check of the raw value", "js", "", "  const file = decodeURIComponent(name);\n  if (!/^[A-Za-z0-9%]+$/.test(name)) throw new Error(\"bad\");\n  const text = fs.readFileSync(path.join(BASE, file), \"utf8\");", "path_traversal", "potential"},
 		{"reassigned after the check", "js", "", "  if (!/^[A-Za-z0-9_]+$/.test(name)) throw new Error(\"bad\");\n  name = name.split(\"_\").join(\"/\");\n  const text = fs.readFileSync(path.join(BASE, name), \"utf8\");", "path_traversal", "needs_review"},
 		{"validator that accepts more", "js", "function isSafeName(v) {\n  return /^[A-Za-z0-9_]+$/.test(v) || v.startsWith(\"refs/\");\n}", "  if (!isSafeName(name)) throw new Error(\"bad\");\n" + shellJS, "command_injection", "needs_review"},
 		{"leading dash where a word starts", "js", "", "  if (!/^[A-Za-z0-9_-]+$/.test(name)) throw new Error(\"bad\");\n" + shellJS, "command_injection", "needs_review"},

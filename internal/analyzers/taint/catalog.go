@@ -2,6 +2,7 @@ package taint
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/devlab-group/mcp-scanner/internal/source/graph"
 	"github.com/devlab-group/mcp-scanner/internal/source/language"
@@ -205,6 +206,15 @@ var sinkPatterns = []sinkPattern{
 	{"sqlx::query", "sql_injection", model.SeverityHigh, 0},
 
 	{"render_template_string", "template_injection", model.SeverityHigh, 0},
+	// A template engine's source is code: jinja2, Mako, Tornado, Django and Cheetah run the
+	// expressions and blocks in the template text they are given, so text from the caller there
+	// runs on the server. Matched by the module path a from-import names (from jinja2 import
+	// Template is jinja2.Template); string.Template only substitutes $names and is not one.
+	{"jinja2.Template", "template_injection", model.SeverityHigh, 0},
+	{"mako.template.Template", "template_injection", model.SeverityHigh, 0},
+	{"tornado.template.Template", "template_injection", model.SeverityHigh, 0},
+	{"django.template.Template", "template_injection", model.SeverityHigh, 0},
+	{"Cheetah.Template.Template", "template_injection", model.SeverityHigh, 0},
 	{"template.New", "template_injection", model.SeverityMedium, 0},
 	{"Template::new", "template_injection", model.SeverityMedium, 0},
 
@@ -423,11 +433,52 @@ var receiverConstructors = map[string]bool{
 	"joinpath": true, "join": true, "resolve": true,
 }
 
+// contentDecoders hand back their argument's content in another encoding, so a chain on one -
+// base64.b64decode(s).decode(), bytes.fromhex(s).decode(), unquote(s).strip() - still carries
+// what the caller sent
+var contentDecoders = map[string]bool{
+	"b64decode": true, "urlsafe_b64decode": true, "standard_b64decode": true, "b32decode": true,
+	"b16decode": true, "b85decode": true, "a85decode": true, "decodebytes": true,
+	"fromhex": true, "unhexlify": true, "a2b_base64": true, "a2b_hex": true,
+	"unquote": true, "unquote_plus": true, "unquote_to_bytes": true,
+}
+
+// receiverConstructorCallees are receiver calls matched by their whole callee text, where the last
+// name alone (from) is too common: Buffer.from(s, "base64").toString() decodes the caller's text
+var receiverConstructorCallees = map[string]bool{"Buffer.from": true}
+
 // matchReceiverConstructor checks receiverConstructors by the callee's
 // final method/function name, the same parser.LastSegment matching
-// matchMethodSink uses
+// matchMethodSink uses, and receiverConstructorCallees by the whole callee
 func matchReceiverConstructor(calleeText string) bool {
-	return receiverConstructors[parser.LastSegment(calleeText)]
+	last := parser.LastSegment(calleeText)
+	return receiverConstructors[last] || contentDecoders[last] || receiverConstructorCallees[strings.TrimSpace(calleeText)]
+}
+
+// decodesContent reports whether a call is a content decoder - base64.b64decode(s), unquote(s),
+// atob(s), decodeURIComponent(s) - or .decode() / .toString() straight on one, as in
+// base64.b64decode(s).decode() and Buffer.from(s, "base64").toString(): the result is the
+// argument's text in another encoding, a known step rather than a call the scanner could not follow
+func decodesContent(calleeText string) bool {
+	text := strings.Join(strings.Fields(calleeText), "")
+	switch text {
+	case "atob", "decodeURIComponent", "decodeURI":
+		return true
+	}
+	last := parser.LastSegment(text)
+	if contentDecoders[last] {
+		return true
+	}
+	if last != "decode" && last != "toString" {
+		return false
+	}
+	head := strings.TrimSuffix(text, "."+last)
+	open := strings.Index(head, "(")
+	if open <= 0 || !strings.HasSuffix(head, ")") {
+		return false
+	}
+	inner := head[:open]
+	return contentDecoders[parser.LastSegment(inner)] || receiverConstructorCallees[inner]
 }
 
 // gatedMethodSinkPatterns match the verbs of an HTTP client after httpClientReceiver checks the

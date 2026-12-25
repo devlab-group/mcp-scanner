@@ -73,6 +73,17 @@ type facts struct {
 	allowHeaders bool
 	// originChecks are tests of the request's Origin header, an allowlist in front of the route
 	originChecks []site
+	// hostChecks are tests of the request's Host header (req.headers.host, r.Host,
+	// headers.get("host")) in a condition: the check that stops a rebound page on localhost
+	hostChecks []site
+	// rebindGuards are DNS rebinding protections the server turns on: the SDK's Host or Origin
+	// validation middleware, a transport's protection flag with an allowed list, Python's
+	// security_settings on a low-level transport
+	rebindGuards []site
+	// rebindOff are explicit switches that turn an SDK's default localhost protection off
+	// (DisableLocalhostProtection: true, WithDisableLocalhostProtection(true),
+	// TransportSecuritySettings(enable_dns_rebinding_protection=False))
+	rebindOff []site
 	// statefulHTTP is set for a Streamable HTTP transport with session ids, which a page can only
 	// continue when the CORS layer exposes the Mcp-Session-Id header
 	statefulHTTP bool
