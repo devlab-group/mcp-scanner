@@ -180,8 +180,9 @@ func commonDirDepth(a, b string) int {
 // addCall records one setRequestHandler call once it has been classified,
 // resolving its handler argument the same way emitDirect resolves a
 // registration's handler: an inline function literal's own HandlerID when
-// there is one, a named reference otherwise
-func (st *requestHandlerState) addCall(g *graph.Graph, idx index, c graph.Call) {
+// there is one, a named reference otherwise, and the function a wrapping call
+// is given - setRequestHandler(CallToolRequestSchema, withTelemetry(async (request) => {...}))
+func (st *requestHandlerState) addCall(g *graph.Graph, idx index, callsByFile map[string][]int, c graph.Call) {
 	if callee, _, _ := strings.Cut(parser.LastSegment(c.CalleeText), "["); callee == "Server" {
 		// Server[Any](...) is the same constructor with a type argument
 		// The Python SDK 2.x low-level server takes its handlers as constructor keywords:
@@ -209,6 +210,14 @@ func (st *requestHandlerState) addCall(g *graph.Graph, idx index, c graph.Call) 
 		a = &c.Args[1]
 	}
 	sym, id := resolveHandlerArg(g, idx, a)
+	if id == "" && len(c.Args) == 2 {
+		// the handler is a call: a wrapper (timing, telemetry, auth) around the function that
+		// runs, read the way a wrapped registration's handler is. A factory fed only data
+		// (makeHandler(config)) yields no function argument and stays unresolved.
+		if w := wrappedHandler(g, idx, callsByFile, c); w != nil {
+			sym, id = resolveHandlerArg(g, idx, w)
+		}
+	}
 	if role.list {
 		st.sites = append(st.sites, listSite{kind: role.kind, sym: sym, file: c.File, line: c.Line})
 		return

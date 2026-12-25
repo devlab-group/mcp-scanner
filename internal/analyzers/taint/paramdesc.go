@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/devlab-group/mcp-scanner/internal/source/graph"
+	"github.com/devlab-group/mcp-scanner/internal/source/parser"
 	"github.com/devlab-group/mcp-scanner/internal/source/targetfs"
 	"github.com/devlab-group/mcp-scanner/pkg/model"
 )
@@ -230,7 +231,9 @@ func schemaDefinition(g *graph.Graph, file, name string) string {
 		}
 		text := string(data)
 		if loc := def.FindStringIndex(text); loc != nil {
-			return entryAt(text, loc[1], true)
+			// the schema's own text without its comments: a comment's commas, quotes and
+			// apostrophes would otherwise split or join its entries
+			return entryAt(parser.StripJSComments(text[loc[1]:min(len(text), loc[1]+8000)]), 0, true)
 		}
 	}
 	return ""

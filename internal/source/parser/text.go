@@ -181,6 +181,99 @@ func SplitTopLevelSep(inner string, sep byte) []string {
 	return parts
 }
 
+// StripJSComments replaces each JavaScript/TypeScript comment in text with one space (a line
+// comment keeps its newline) and leaves string, template and regular-expression literals as they
+// are: "see https://x.org" and /^a\/\/b$/ hold no comment. A '/' opens a regular expression where
+// an operand is expected (at the start, or after one of ( , = : [ ! & | ? { } ; + - * % < > ~ ^);
+// elsewhere it is division. Text read as a list of entries - a zod schema's - then splits on its
+// real commas: a comment's commas, quotes and apostrophes no longer start or join entries.
+func StripJSComments(text string) string {
+	if !strings.Contains(text, "//") && !strings.Contains(text, "/*") {
+		return text
+	}
+	var b strings.Builder
+	b.Grow(len(text))
+	var quote byte
+	var prev byte // the last non-space byte outside comments
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if quote != 0 {
+			b.WriteByte(c)
+			if c == '\\' && i+1 < len(text) {
+				i++
+				b.WriteByte(text[i])
+			} else if c == quote {
+				quote, prev = 0, c
+			}
+			continue
+		}
+		next := byte(0)
+		if i+1 < len(text) {
+			next = text[i+1]
+		}
+		switch {
+		case c == '"' || c == '\'' || c == '`':
+			quote = c
+			b.WriteByte(c)
+		case c == '/' && next == '/':
+			b.WriteByte(' ')
+			j := strings.IndexByte(text[i:], '\n')
+			if j < 0 {
+				return b.String()
+			}
+			i += j - 1 // the newline is written on the next turn
+		case c == '/' && next == '*':
+			b.WriteByte(' ')
+			j := strings.Index(text[i+2:], "*/")
+			if j < 0 {
+				return b.String()
+			}
+			i += 2 + j + 1
+		case c == '/' && (prev == 0 || strings.IndexByte("(,=:[!&|?{};+-*%<>~^", prev) >= 0):
+			end := regexLiteralEnd(text, i)
+			if end < 0 {
+				b.WriteByte(c) // a newline before the closing slash: not a regular expression
+				prev = c
+				continue
+			}
+			for end+1 < len(text) && (text[end+1] >= 'a' && text[end+1] <= 'z') {
+				end++ // flags
+			}
+			b.WriteString(text[i : end+1])
+			i, prev = end, '/'
+		default:
+			b.WriteByte(c)
+			if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
+				prev = c
+			}
+		}
+	}
+	return b.String()
+}
+
+// regexLiteralEnd is the index of the '/' that closes the regular expression opened at text[start],
+// or -1 when a newline comes first. Escapes and character classes ([/]) do not close it.
+func regexLiteralEnd(text string, start int) int {
+	inClass := false
+	for k := start + 1; k < len(text); k++ {
+		switch text[k] {
+		case '\\':
+			k++
+		case '\n':
+			return -1
+		case '[':
+			inClass = true
+		case ']':
+			inClass = false
+		case '/':
+			if !inClass {
+				return k
+			}
+		}
+	}
+	return -1
+}
+
 // stripComment removes the line/block comment syntax, for use as a leading
 // doc comment
 func stripComment(text string) string {

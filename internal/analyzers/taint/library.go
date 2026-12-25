@@ -1,8 +1,11 @@
 package taint
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
+
+	"github.com/devlab-group/mcp-scanner/internal/source/parser"
 )
 
 // A method matched as SQL by its name alone - execute, query - on an object the code builds from
@@ -121,6 +124,75 @@ func (c *ctx) projectModule(mod string) bool {
 		for _, s := range fs {
 			if s == segs[0] || s == last {
 				return true // a folder of the tree: a package of this project or a workspace
+			}
+		}
+	}
+	return false
+}
+
+// discordManagers are the discord.js managers whose fetch(id) asks Discord's own API for one
+// record (a channel, a guild, a member, a message): the host is fixed and the argument is an id
+var discordManagers = map[string]bool{
+	"channels": true, "guilds": true, "members": true, "messages": true, "users": true, "roles": true,
+	"emojis": true, "threads": true, "bans": true, "invites": true, "stickers": true, "commands": true,
+	"reactions": true, "scheduledEvents": true, "stageInstances": true, "permissions": true,
+}
+
+// imapLibraries are IMAP clients whose fetch reads messages from the configured mail server
+var imapLibraries = map[string]bool{"imapflow": true, "imap": true, "node-imap": true, "imap-simple": true}
+
+// nonHTTPFetch says why a fetch method that is not the global fetch belongs to a library whose
+// fetch is not an HTTP request to an address: a discord.js manager (the project imports
+// discord.js and the call is <...>.channels.fetch, <...>.guilds.fetch, ...), or an IMAP client
+// (this file imports one, or the receiver is named for IMAP and the project imports one). A
+// receiver whose root name is an import of another module (undici.fetch) is never one of them.
+// It returns "" when it does not know.
+func (c *ctx) nonHTTPFetch(file, sinkText string) string {
+	segs := strings.Split(strings.TrimSpace(sinkText), ".")
+	if len(segs) < 2 || segs[len(segs)-1] != "fetch" {
+		return ""
+	}
+	root := segs[0]
+	if root == "this" && len(segs) > 2 {
+		root = segs[1]
+	}
+	if mod, ok := c.moduleAliases[fileAlias{file: file, name: root}]; ok && !discordModule(mod) && !imapLibraries[mod] {
+		return ""
+	}
+	if f := c.g.Files[file]; f != nil {
+		for _, imp := range f.Imports {
+			if imp.Alias == root || parser.LastSegment(imp.Path) == root {
+				if !discordModule(imp.Path) && !imapLibraries[imp.Path] {
+					return ""
+				}
+			}
+		}
+	}
+	if len(segs) >= 3 && discordManagers[segs[len(segs)-2]] && c.projectImports(discordModule) {
+		return fmt.Sprintf("the project uses discord.js, whose %s manager's fetch asks Discord's own API for one record by id; the argument is an id, not a URL", segs[len(segs)-2])
+	}
+	fileImap := false
+	if f := c.g.Files[file]; f != nil {
+		for _, imp := range f.Imports {
+			if imapLibraries[imp.Path] {
+				fileImap = true
+			}
+		}
+	}
+	if fileImap || (strings.Contains(strings.ToLower(sinkText), "imap") && c.projectImports(func(p string) bool { return imapLibraries[p] })) {
+		return "the receiver is an IMAP client, whose fetch reads messages from the configured mail server, not a URL"
+	}
+	return ""
+}
+
+func discordModule(p string) bool { return p == "discord.js" || strings.HasPrefix(p, "@discordjs/") }
+
+// projectImports reports whether any file of the project imports a module the predicate accepts
+func (c *ctx) projectImports(accept func(string) bool) bool {
+	for _, f := range c.g.Files {
+		for _, imp := range f.Imports {
+			if accept(imp.Path) {
+				return true
 			}
 		}
 	}
