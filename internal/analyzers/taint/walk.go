@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	sitter "github.com/tree-sitter/go-tree-sitter"
@@ -233,6 +234,9 @@ type ctx struct {
 	// sinkHits collects, during a sink summary walk (sinkSummary), the sinks the walk reached
 	sinkHits      *[]sinkHit
 	sinkSummaries map[string]*sinkHit
+	// memberFiles lists, per object name, the files whose top-level const object of that name
+	// holds functions under its keys (graph.File.ObjectMembers), built once on first use
+	memberFiles map[string][]string
 
 	// These counters describe taint's own capped, timed-out, or unreadable
 	// reparses. They become limits, not capability skips.
@@ -3156,6 +3160,14 @@ func callsItselfThroughReceiver(calleeText string, sym *graph.Symbol, file strin
 // may narrow several candidates using the caller's imports. parser.Resolve instead breaks such a
 // tie when one candidate is defined in the calling file.
 func (c *ctx) resolveCallee(file, calleeText string) (*graph.Symbol, bool) {
+	if sym, ok := c.resolveMember(file, calleeText); ok {
+		return sym, true
+	}
+	if builtinReceiver(c.g.Files[file], calleeText) {
+		// fs.writeFile(...), process.stderr.write(...): the runtime's method, never the project's
+		// function of the same name (a test helper writeFile is not what fs.writeFile runs)
+		return nil, false
+	}
 	name := parser.LastSegment(calleeText)
 	cands := c.ownLanguage(file, c.idx[name])
 	if len(cands) > 1 {
@@ -3171,6 +3183,171 @@ func (c *ctx) resolveCallee(file, calleeText string) (*graph.Symbol, bool) {
 		return nil, false
 	}
 	return sym, true
+}
+
+// resolveMember resolves recv.key(...) where recv is a top-level const object whose key holds a
+// function - export const getFigmaDataTool = { name, parameters, handler: getFigmaData }, called
+// as getFigmaDataTool.handler(params) from a registration - to that function. recv must be the
+// calling file's own object, or a name the file imports from a relative path that exactly one
+// file of the tree defines such an object for. The function is the inline one on the key's line,
+// or the definition of that name in the object's file, or the one the object's file imports.
+func (c *ctx) resolveMember(file, calleeText string) (*graph.Symbol, bool) {
+	recv, key, ok := strings.Cut(calleeText, ".")
+	if !ok || recv == "" || strings.ContainsAny(key, ".([ ") || strings.ContainsAny(recv, "([ ") || recv == "this" {
+		return nil, false
+	}
+	from := c.g.Files[file]
+	if from == nil {
+		return nil, false
+	}
+	objFile := ""
+	if from.ObjectMembers[recv] != nil {
+		objFile = file
+	} else {
+		// the files the relative imports that bind recv name: ./tools/x.js is tools/x.ts or
+		// tools/x.js beside the importing file, ./tools a tools/index file
+		var bases []string
+		for _, imp := range from.Imports {
+			if imp.Alias == recv && (strings.HasPrefix(imp.Path, "./") || strings.HasPrefix(imp.Path, "../")) {
+				bases = append(bases, stripJSExt(path.Clean(path.Join(path.Dir(file), imp.Path))))
+			}
+		}
+		if len(bases) == 0 {
+			return nil, false
+		}
+		if c.memberFiles == nil {
+			c.memberFiles = map[string][]string{}
+			for p, f := range c.g.Files {
+				for name := range f.ObjectMembers {
+					c.memberFiles[name] = append(c.memberFiles[name], p)
+				}
+			}
+		}
+		// a barrel file (tools/index.ts: export { tool } from "./tool.js") hands the name on;
+		// follow it up to two steps
+		name := recv
+		var hits []string
+		for hop := 0; hop < 3 && len(hits) == 0 && len(bases) > 0; hop++ {
+			for _, p := range c.memberFiles[name] {
+				stem := stripJSExt(p)
+				for _, base := range bases {
+					if p != file && (stem == base || stem == base+"/index") {
+						hits = append(hits, p)
+						break
+					}
+				}
+			}
+			if len(hits) > 0 || hop == 2 {
+				break
+			}
+			var next []string
+			nextName := ""
+			for _, base := range bases {
+				for _, cand := range []string{base, base + "/index"} {
+					for _, ext := range []string{".ts", ".js", ".mts", ".mjs", ".tsx"} {
+						bf := c.g.Files[cand+ext]
+						if bf == nil {
+							continue
+						}
+						if re, ok := bf.ReExports[name]; ok {
+							rp, orig, _ := strings.Cut(re, "#")
+							next = append(next, stripJSExt(path.Clean(path.Join(path.Dir(cand+ext), rp))))
+							nextName = orig
+						}
+					}
+				}
+			}
+			if len(next) == 0 || nextName == "" {
+				break
+			}
+			bases, name = next, nextName
+		}
+		if len(hits) != 1 {
+			return nil, false
+		}
+		objFile = hits[0]
+		recv = name
+	}
+	v, ok := c.g.Files[objFile].ObjectMembers[recv][key]
+	if !ok {
+		return nil, false
+	}
+	isFunc := func(s *graph.Symbol) bool {
+		return s != nil && (s.Kind == graph.KindFunction || s.Kind == graph.KindMethod)
+	}
+	if l, inline := strings.CutPrefix(v, "@"); inline {
+		line, err := strconv.Atoi(l)
+		if err != nil {
+			return nil, false
+		}
+		var hit *graph.Symbol
+		for _, s := range c.g.Symbols {
+			if s.File == objFile && s.Line == line && isFunc(s) {
+				if hit != nil {
+					return nil, false
+				}
+				hit = s
+			}
+		}
+		return hit, hit != nil
+	}
+	cands := c.ownLanguage(objFile, c.idx[v])
+	var local *graph.Symbol
+	for _, id := range cands {
+		if s := c.g.Symbols[id]; isFunc(s) && s.File == objFile {
+			if local != nil {
+				return nil, false
+			}
+			local = s
+		}
+	}
+	if local != nil {
+		return local, true
+	}
+	if len(cands) == 1 {
+		if s := c.g.Symbols[cands[0]]; isFunc(s) {
+			return s, true
+		}
+		return nil, false
+	}
+	return c.resolveByImport(objFile, cands)
+}
+
+// jsGlobalObjects are JavaScript runtime objects whose methods are never a project's functions
+var jsGlobalObjects = map[string]bool{"process": true, "console": true, "globalThis": true, "JSON": true, "Math": true, "Object": true, "Array": true, "Promise": true, "Buffer": true, "Reflect": true, "Number": true, "String": true, "Date": true}
+
+// nodeBuiltinModules are the Node modules a bare import may name
+var nodeBuiltinModules = map[string]bool{"fs": true, "fs/promises": true, "path": true, "os": true, "child_process": true, "crypto": true, "http": true, "https": true, "net": true, "url": true, "util": true, "stream": true, "zlib": true, "events": true, "readline": true, "dns": true, "tls": true, "buffer": true, "querystring": true, "assert": true, "worker_threads": true, "timers": true, "timers/promises": true, "stream/promises": true, "perf_hooks": true, "v8": true, "vm": true}
+
+// builtinReceiver reports a JavaScript/TypeScript call on a runtime object or on a name the file
+// imports from a Node built-in module: fs.writeFile, path.join, process.stderr.write, console.log
+func builtinReceiver(f *graph.File, calleeText string) bool {
+	if f == nil || languageFamily(f.Language) != string(language.JavaScript) {
+		return false
+	}
+	root, _, ok := strings.Cut(calleeText, ".")
+	if !ok || root == "" {
+		return false
+	}
+	if jsGlobalObjects[root] {
+		return true
+	}
+	for _, imp := range f.Imports {
+		if imp.Alias == root && (strings.HasPrefix(imp.Path, "node:") || nodeBuiltinModules[imp.Path]) {
+			return true
+		}
+	}
+	return false
+}
+
+// stripJSExt drops a JavaScript/TypeScript extension: an import names ./x.js for the source x.ts
+func stripJSExt(p string) string {
+	for _, ext := range []string{".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"} {
+		if strings.HasSuffix(p, ext) {
+			return strings.TrimSuffix(p, ext)
+		}
+	}
+	return p
 }
 
 // ownLanguage keeps the definitions a call in file can reach: those in the file's own language,

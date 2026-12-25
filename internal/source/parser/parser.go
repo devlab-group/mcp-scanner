@@ -80,8 +80,16 @@ type FileResult struct {
 	TemplateConstants map[string]string
 	// ToolDescriptors lists Go assignments of mcp-go's NewTool call to one name (see graph.File)
 	ToolDescriptors []graph.LocalCall
-	// ToolObjects lists JavaScript/TypeScript object literals that read as an MCP tool (see graph.File)
+	// ToolObjects lists JavaScript/TypeScript object literals and Python constructor records that
+	// read as an MCP tool (see graph.File)
 	ToolObjects []graph.ToolObject
+	// ObjectMembers lists the functions the keys of top-level const objects hold (see graph.File)
+	ObjectMembers map[string]map[string]string
+	// ReExports lists re-exports from relative paths (see graph.File)
+	ReExports map[string]string
+	// DynamicImports lists the dotted module names a Python file spells as string literals for
+	// importlib (see graph.File)
+	DynamicImports []string
 }
 
 // localSymbol tracks a symbol's byte range so calls and decorators found later
@@ -291,6 +299,8 @@ func ParseFile(ctx context.Context, adapter *language.Adapter, path string, src 
 	switch adapter.ID {
 	case language.Python:
 		res.Constants = pythonModuleConstants(root, src)
+		res.ToolObjects = pyToolObjects(root, src)
+		res.DynamicImports = pyDynamicImports(root, src)
 	case language.Java:
 		res.Constants = javaConstants(root, src)
 	case language.Rust:
@@ -298,6 +308,8 @@ func ParseFile(ctx context.Context, adapter *language.Adapter, path string, src 
 	case language.JavaScript, language.TypeScript:
 		res.Constants, res.ObjectConstants, res.TemplateConstants = jsModuleConstants(root, src)
 		res.ToolObjects = jsToolObjects(root, src)
+		res.ObjectMembers = jsObjectMembers(root, src, res.ObjectConstants)
+		res.ReExports = jsReExports(root, src)
 	case language.Go:
 		res.Constants = goFileConstants(root, src)
 		res.ToolDescriptors = goToolDescriptors(root, src)
