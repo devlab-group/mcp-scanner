@@ -86,6 +86,18 @@ func opensForWriting(call graph.Call) bool {
 // three languages write them
 var envReadText = regexp.MustCompile(`\bos\.environ(?:\.get)?\s*[\[(]\s*["']([A-Za-z_]\w*)["']|\b(?:os\.)?getenv\s*\(\s*["']([A-Za-z_]\w*)["']|\bprocess\.env\.([A-Za-z_]\w*)|\bprocess\.env\[\s*["'` + "`" + `]([A-Za-z_]\w*)["'` + "`" + `]\s*\]|\bos\.(?:Getenv|LookupEnv)\s*\(\s*"([A-Za-z_]\w*)"`)
 
+// envReadComputed finds environment reads whose variable name is built at run time: a Python
+// f-string (os.getenv(f"{exchange}_API_KEY")), a JavaScript template (process.env[`${p}_TOKEN`]),
+// or a name joined to a fixed part (os.getenv(prefix + "_SECRET"), os.Getenv(p + "_API_KEY"))
+var envReadComputed = regexp.MustCompile(`\bos\.(?:environ(?:\.get)?\s*[\[(]|getenv\s*\()\s*f["']([^"'\n]{1,80})["']` +
+	`|\bos\.(?:environ(?:\.get)?\s*[\[(]|getenv\s*\()\s*[\w.]+\s*\+\s*["']([^"'\n]{1,60})["']` +
+	"|\\bprocess\\.env\\[\\s*`([^`\\n]{1,80})`\\s*\\]" +
+	`|\bprocess\.env\[\s*[\w.]+\s*\+\s*["']([^"'\n]{1,60})["']\s*\]` +
+	`|\bos\.(?:Getenv|LookupEnv)\s*\(\s*[\w.]+\s*\+\s*"([^"\n]{1,60})"`)
+
+// computedPart is the run-time part of a built name, in either language's placeholder
+var computedPart = regexp.MustCompile(`\$?\{[^}]*\}`)
+
 // credentialWords are the name parts that make a variable a credential; matched as whole parts
 // of the name, so KEYWORDS and KEYBOARD are not keys
 var credentialWords = map[string]bool{
@@ -148,12 +160,27 @@ func privateKeyName(name string) bool {
 	return strings.Contains(u, "PRIVATE_KEY") || strings.Contains(u, "PRIVATEKEY") || strings.Contains(u, "MNEMONIC") || strings.Contains(u, "SEED_PHRASE")
 }
 
-// credentialEnv lists the credential-named environment variables a source text reads
+// credentialEnv lists the credential-named environment variables a source text reads; a name built
+// at run time counts by its fixed part alone ("{exchange}_API_KEY" is a key, "{token_kind}_URL" is not)
 func credentialEnv(src string) []string {
 	var out []string
 	for _, m := range envReadText.FindAllStringSubmatch(src, -1) {
 		name := strings.Join(m[1:], "")
 		if name != "" && credentialName(name) && !containsString(out, name) {
+			out = append(out, name)
+		}
+	}
+	for _, m := range envReadComputed.FindAllStringSubmatch(src, -1) {
+		var name, fixed string
+		if built := m[1] + m[3]; built != "" {
+			// an f-string or a template: its placeholders are the run-time part (none: a plain name)
+			name, fixed = built, computedPart.ReplaceAllString(built, " ")
+		} else {
+			// a name joined to a fixed part: show where the run-time part goes
+			fixed = m[2] + m[4] + m[5]
+			name = "<name>" + fixed
+		}
+		if strings.TrimSpace(fixed) != "" && credentialName(fixed) && !containsString(out, name) {
 			out = append(out, name)
 		}
 	}
@@ -191,18 +218,45 @@ type start struct {
 
 // capabilityPower weighs what the capabilities in scope reach, and the code of the extra files
 // when the server dispatches tools itself (no registered capability to start from)
-func (a *analysis) capabilityPower(scope string, extraFiles []string) power {
+func (a *analysis) capabilityPower(scope string, extraFiles []string, endpoint string, owned map[string]bool) power {
 	var p power
 	var starts []start
 	seen := map[graph.SymbolID]bool{}
+	// the files the server is known to load: its endpoint, the files that dispatch tools, and those
+	// that register the tools weighed
+	seeds := append([]string{endpoint}, extraFiles...)
+	// tools a test or a stand-in server registers are not served by a real endpoint
+	scaffolding := func(file string) bool {
+		return !testPath.MatchString(endpoint) && !standInPath.MatchString(endpoint) &&
+			(testPath.MatchString(file) || standInPath.MatchString(file))
+	}
+	if owned != nil {
+		// the endpoint's own server: the tools registered in its file and the local modules it
+		// imports. A package of several servers gives each only its own; none found that way
+		// (tools registered by other means) weighs the whole package, as before.
+		// only a tool settles it: resources or prompts alone in those files say nothing about where
+		// the tools are registered (some servers load their tools by reflection)
+		n := 0
+		for _, c := range a.g.Capabilities {
+			if c.Kind == graph.CapabilityTool && c.Handler != "" && inScope(c.File, scope) && owned[c.File] && !scaffolding(c.File) {
+				n++
+			}
+		}
+		if n == 0 {
+			owned = nil
+		}
+	}
 	for _, c := range a.g.Capabilities {
-		if c.Handler == "" || !inScope(c.File, scope) || seen[c.Handler] {
+		if c.Handler == "" || !inScope(c.File, scope) || seen[c.Handler] || scaffolding(c.File) || (owned != nil && !owned[c.File]) {
 			continue
 		}
 		if _, ok := a.g.Symbols[c.Handler]; !ok {
 			continue
 		}
 		seen[c.Handler] = true
+		// the file that registers the tool, not its handler's: a handler matched by name may be a
+		// same-named function of a script, and the server's own handler file is imported by this one
+		seeds = append(seeds, c.File)
 		p.tools++
 		starts = append(starts, start{c.Handler, fmt.Sprintf("%s %q", c.Kind, source.DisplayName(c)), declaresFiles(c.Name + " " + c.Description)})
 	}
@@ -271,8 +325,25 @@ func (a *analysis) capabilityPower(scope string, extraFiles []string) power {
 		}
 	}
 	sort.Strings(paths)
+	creds := map[string][]string{}
+	var withCred []string
 	for _, path := range paths {
-		for _, v := range credentialEnv(a.source(path)) {
+		if vs := credentialEnv(a.source(path)); len(vs) > 0 {
+			creds[path] = vs
+			withCred = append(withCred, path)
+		}
+	}
+	// only in a file the server loads: a script or a harness beside it can be reached by a call
+	// matched to one of its functions by name, but it runs on its own and its key is not the server's
+	var loaded map[string]bool
+	if len(withCred) > 0 {
+		loaded = a.loadedFiles(scope, seeds, withCred)
+	}
+	for _, path := range withCred {
+		if loaded != nil && !loaded[path] {
+			continue
+		}
+		for _, v := range creds[path] {
 			p.credential("the server code in "+path, v)
 		}
 	}

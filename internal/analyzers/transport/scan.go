@@ -16,6 +16,7 @@ import (
 	"github.com/devlab-group/mcp-scanner/internal/source/inventory"
 	"github.com/devlab-group/mcp-scanner/internal/source/language"
 	"github.com/devlab-group/mcp-scanner/internal/source/parser"
+	"github.com/devlab-group/mcp-scanner/internal/source/targetfs"
 )
 
 // bind is where a listen site puts the endpoint, ordered from safest to most exposed
@@ -158,6 +159,19 @@ func newReader(g *graph.Graph) *reader {
 		}
 	}
 	return r
+}
+
+// list returns the names in dir ("" is the scan root), read through targetfs like every other
+// read of the scanned tree; nothing when the directory cannot be read
+func (r *reader) list(dir string) []string {
+	if dir == "" {
+		dir = "."
+	}
+	names, err := targetfs.ReadDirNames(r.g.Root, dir)
+	if err != nil {
+		return nil
+	}
+	return names
 }
 
 func (r *reader) close() {
