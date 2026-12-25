@@ -8,6 +8,7 @@ import (
 
 	"github.com/devlab-group/mcp-scanner/internal/source/graph"
 	"github.com/devlab-group/mcp-scanner/internal/source/parser"
+	"github.com/devlab-group/mcp-scanner/internal/source/shipping"
 	"github.com/devlab-group/mcp-scanner/internal/source/targetfs"
 	"github.com/devlab-group/mcp-scanner/pkg/model"
 )
@@ -36,14 +37,12 @@ type guardIndex struct {
 	// hit is where the last check before() found sits and which value it tests, so the check's
 	// own pattern can be read (regexguard.go)
 	hit guardHit
-	// elsewhere, manifests and dirs cache what the not-shipped rule read (notshipped.go)
-	elsewhere *string
+	// shipIdx is the not-shipped rule over this tree, with what it read (notshipped.go)
+	shipIdx *shipping.Index
 	// surfaceImports caches whether any import names MCP (mcpsurface.go)
 	surfaceImports *bool
 	// callIndex lists the graph's calls by file and line (locator.go)
 	callIndex map[string][]graph.Call
-	manifests map[string]manifestRead
-	dirs      map[string]dirRead
 }
 
 // guardHit locates one check: the file and line of the test and the name of the value it tests

@@ -14,6 +14,7 @@ import (
 
 	"github.com/devlab-group/mcp-scanner/internal/source"
 	"github.com/devlab-group/mcp-scanner/internal/source/graph"
+	"github.com/devlab-group/mcp-scanner/internal/source/shipping"
 	"github.com/devlab-group/mcp-scanner/pkg/analyzer"
 	"github.com/devlab-group/mcp-scanner/pkg/model"
 )
@@ -59,7 +60,9 @@ func (*Analyzer) Analyze(ctx context.Context, target model.Target, ac *analyzer.
 	// saying it could not compare this capability at all, which leaves it unaccounted so
 	// Coverage.Gaps() reports it and the scan downgrades. A skip would balance the arithmetic
 	// and let one uncomparable capability alongside one ordinary one report full coverage.
-	var hits [][]string // the sensitive sources behind each finding, index-aligned with findings
+	var hits [][]string        // the sensitive sources behind each finding, index-aligned with findings
+	var ships []shipping.State // where each finding's capability is registered, index-aligned too
+	ship := shipping.New(g.Root, g, nil, nil)
 	for _, cap := range g.Capabilities {
 		if ctx.Err() != nil {
 			break
@@ -89,12 +92,45 @@ func (*Analyzer) Analyze(ctx context.Context, target model.Target, ac *analyzer.
 			}
 			return fl
 		}
-		for _, f := range mismatches(cap, actual, sawUnknown, flowOf) {
+		// whether every process is a fixed program is judged on its own walk, with every name of
+		// the handler's parameter declarations as the caller's data: a misread parameter must not
+		// make a process look fixed
+		var broad *flow
+		var broadReached map[graph.SymbolID]bool
+		broadOf := func() *flow {
+			if broad == nil {
+				broadReached, _ = g.Reachable(handler)
+				broadReached[handler] = true
+				broad = walkFlowFrom(g, handler, broadReached, allParamIdents, true)
+			}
+			return broad
+		}
+		fixedOf := func() ([]string, bool) { return broadOf().fixedProcesses() }
+		// whether a credential goes only to the service it is named for is judged on the same
+		// cautious walk
+		name := source.DisplayName(cap)
+		ownOf := func(credNames []string) ([]string, string, bool) {
+			fl := broadOf()
+			if fl.unlinkedCaller || fl.unlinkedCred() {
+				return nil, "", false
+			}
+			return ownService(g, fl, broadReached, credNames, name)
+		}
+		found := mismatches(cap, actual, sawUnknown, flowOf, fixedOf, ownOf)
+		if len(found) == 0 {
+			continue
+		}
+		// a capability registered in test or evaluation code is not one the released server
+		// serves: weighed as taint weighs a path in such code
+		state, why := ship.Capability(cap)
+		for _, f := range found {
+			shipping.Weigh(&f, state, why, fmt.Sprintf("%s %q", cap.Kind, source.DisplayName(cap)), cap.File)
 			findings = append(findings, f)
 			hits = append(hits, actual.SensitiveHits)
+			ships = append(ships, state)
 		}
 	}
-	findings = collapseSharedCredential(findings, hits)
+	findings = collapseSharedCredential(findings, hits, ships)
 
 	model.SortFindings(findings)
 
@@ -211,7 +247,7 @@ func mark(cs *capSet, cat category) {
 // at MEDIUM. A
 // credential read from a sensitive file (an SSH key, a cloud credentials file) is never the
 // server's own service and keeps its severity.
-func mismatches(cap graph.Capability, actual capSet, sawUnknown bool, flowOf func() *flow) []model.Finding {
+func mismatches(cap graph.Capability, actual capSet, sawUnknown bool, flowOf func() *flow, fixedOf func() ([]string, bool), ownOf func([]string) ([]string, string, bool)) []model.Finding {
 	callerData := func() bool { return flowOf().callerReaches }
 	if !actual.any() {
 		return nil
@@ -244,18 +280,19 @@ func mismatches(cap graph.Capability, actual capSet, sawUnknown bool, flowOf fun
 			findings = append(findings, f)
 		case route == credOwnService && envOnly:
 			// most likely the server signing in to its own service; the description does not say
-			// so, and a hard-coded foreign host would look the same, so a person still decides
+			// so, and a hard-coded foreign host would look the same, so a person still decides -
+			// unless the host is the service the credential or the server is named for
 			f := mkFinding(cap, rule,
 				"handler reads a credential from the environment and sends it only to a fixed or configured host; the description mentions neither",
 				model.SeverityMedium, 0.5, actual, sawUnknown)
 			f.Triage, f.TriageReason = model.TriageNeedsReview, "the credential the operator configured goes only to requests on a fixed or configured host, most likely the server signing in to its own service; the description does not say so, and a hard-coded foreign host would look the same"
-			findings = append(findings, f)
+			findings = append(findings, ownServiceContext(f, actual, ownOf))
 		case envOnly:
 			f := mkFinding(cap, rule,
 				"handler reads a credential from the environment and makes an outbound network call; neither is fully declared",
 				model.SeverityMedium, 0.6, actual, sawUnknown)
 			f.Triage, f.TriageReason = model.TriageNeedsReview, "the handler reads a credential and makes a network call, but the scanner did not trace the credential to a request with a settled address (it may go into a client object, or the address is built at run time); where it is sent decides between authentication to the server's own service and a leak"
-			findings = append(findings, f)
+			findings = append(findings, ownServiceContext(f, actual, ownOf))
 		default:
 			findings = append(findings, mkFinding(cap, rule,
 				"handler reaches a credential source and makes an outbound network call; neither is fully declared",
@@ -318,7 +355,18 @@ func mismatches(cap graph.Capability, actual capSet, sawUnknown bool, flowOf fun
 				"handler executes an external process and also reaches %s, with none of it declared; together this is a materially more capable handler than its description states",
 				strings.Join(also, " and "))
 		}
-		findings = append(findings, mkFinding(cap, ruleID, why, severity, confidence, actual, sawUnknown))
+		f := mkFinding(cap, ruleID, why, severity, confidence, actual, sawUnknown)
+		// a fixed program the server runs for itself is background, whatever the caller sends; a
+		// description that denies running anything is contradicted by a fixed program too
+		if ruleID == "behavioral.undeclared_process_execution" {
+			if programs, fixed := fixedOf(); fixed {
+				f.Severity = model.SeverityLow
+				f = contextOnly(f, fmt.Sprintf(
+					"every process the handler starts is a fixed program run with an argument list and no shell (%s), and nothing from the caller reaches its arguments: no tool argument and no file content; it runs the same whatever the caller sends, so it is not an action taken on the caller's data; severity lowered from %s",
+					strings.Join(programs, ", "), severity))
+			}
+		}
+		findings = append(findings, f)
 	}
 
 	switch {
@@ -332,6 +380,27 @@ func mismatches(cap graph.Capability, actual capSet, sawUnknown bool, flowOf fun
 			model.SeverityLow, 0.5, actual, sawUnknown))
 	}
 	return reviewWordBased(findings)
+}
+
+// ownServiceContext makes a credential finding context when every request of the handler goes to
+// a fixed origin and every fixed host in its code is the service the credential or the server is
+// named for: the server signing in where the credential was issued
+func ownServiceContext(f model.Finding, actual capSet, ownOf func([]string) ([]string, string, bool)) model.Finding {
+	var names []string
+	for _, h := range actual.SensitiveHits {
+		if n, ok := strings.CutPrefix(h, "env:"); ok {
+			names = append(names, n)
+		}
+	}
+	hosts, word, ok := ownOf(names)
+	if !ok {
+		return f
+	}
+	original := f.Severity
+	f.Severity = model.SeverityLow
+	return contextOnly(f, fmt.Sprintf(
+		"every request the handler makes is addressed to a fixed or configured origin, nothing the caller sends starts an address, and every fixed host in its code (%s) is the service named %q, which the credential or the server is named for: the server signs in to the service the credential was issued for; severity lowered from %s",
+		strings.Join(hosts, ", "), word, original))
 }
 
 // contextOnly marks a finding as context with its reason
@@ -430,9 +499,14 @@ const collapseAt = 3
 
 // collapseSharedCredential reports a credential mismatch once when many tools reach the same
 // credential sources: a shared helper that attaches the server's own token to every request makes
-// each tool's finding the same fact. The kept finding names every tool that shares it.
-func collapseSharedCredential(fs []model.Finding, hits [][]string) []model.Finding {
-	type key struct{ rule, hits string }
+// each tool's finding the same fact. The kept finding names every tool that shares it. Tools
+// registered in test code and tools of the released server are not the same fact: they collapse
+// only among their own kind, so a test's finding never stands in for the server's.
+func collapseSharedCredential(fs []model.Finding, hits [][]string, ships []shipping.State) []model.Finding {
+	type key struct {
+		rule, hits string
+		ship       shipping.State
+	}
 	groups := map[key][]int{}
 	for i, f := range fs {
 		if !strings.Contains(f.RuleID, "credential") || len(hits[i]) == 0 {
@@ -440,7 +514,7 @@ func collapseSharedCredential(fs []model.Finding, hits [][]string) []model.Findi
 		}
 		h := append([]string(nil), hits[i]...)
 		sort.Strings(h)
-		k := key{f.RuleID, strings.Join(h, ",")}
+		k := key{f.RuleID, strings.Join(h, ","), ships[i]}
 		groups[k] = append(groups[k], i)
 	}
 	drop := map[int]bool{}
