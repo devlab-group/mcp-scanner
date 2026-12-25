@@ -80,6 +80,8 @@ type FileResult struct {
 	TemplateConstants map[string]string
 	// ToolDescriptors lists Go assignments of mcp-go's NewTool call to one name (see graph.File)
 	ToolDescriptors []graph.LocalCall
+	// ToolObjects lists JavaScript/TypeScript object literals that read as an MCP tool (see graph.File)
+	ToolObjects []graph.ToolObject
 }
 
 // localSymbol tracks a symbol's byte range so calls and decorators found later
@@ -295,6 +297,7 @@ func ParseFile(ctx context.Context, adapter *language.Adapter, path string, src 
 		res.Constants = rustConstants(root, src)
 	case language.JavaScript, language.TypeScript:
 		res.Constants, res.ObjectConstants, res.TemplateConstants = jsModuleConstants(root, src)
+		res.ToolObjects = jsToolObjects(root, src)
 	case language.Go:
 		res.Constants = goFileConstants(root, src)
 		res.ToolDescriptors = goToolDescriptors(root, src)
@@ -355,6 +358,17 @@ func buildSymbol(adapter *language.Adapter, node *sitter.Node, kind graph.Symbol
 	}
 	line := int(node.StartPosition().Row) + 1
 	params := paramNames(adapter.ID, ParamList(node), src)
+	var binds [][]string
+	if adapter.ID == language.JavaScript || adapter.ID == language.TypeScript {
+		if b := paramBinds(adapter.ID, ParamList(node), src); len(b) == len(params) {
+			for i, names := range b {
+				if len(names) != 1 || names[0] != params[i] {
+					binds = b
+					break
+				}
+			}
+		}
+	}
 	if len(params) > 0 && HasImplicitReceiver(adapter.ID, node, src) {
 		// Params lines up with the arguments at a call site, and nobody
 		// passes self
@@ -367,6 +381,7 @@ func buildSymbol(adapter *language.Adapter, node *sitter.Node, kind graph.Symbol
 		Line:          line,
 		EndLine:       int(node.EndPosition().Row) + 1,
 		Params:        params,
+		ParamBinds:    binds,
 		Doc:           leadingDoc(adapter.ID, node, src),
 		ReturnLiteral: returnLiteral(adapter.ID, node, src),
 		ReturnText:    returnText(adapter.ID, node, src),

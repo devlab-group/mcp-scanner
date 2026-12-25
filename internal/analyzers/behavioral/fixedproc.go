@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/devlab-group/mcp-scanner/internal/source/graph"
+	"github.com/devlab-group/mcp-scanner/internal/source/targetfs"
 )
 
 // A handler that runs a process its description does not mention is a question only when the
@@ -48,7 +49,7 @@ func startsProcess(calleeText string) bool {
 // fixedProgram returns the program a process call runs when it is a literal started with an
 // argument list and no shell, and is not a shell, an interpreter or a launcher of other programs;
 // ok is false otherwise, and whenever the call does not settle it
-func fixedProgram(c graph.Call) (program string, ok bool) {
+func fixedProgram(c graph.Call, known func(string) bool) (program string, ok bool) {
 	t := c.CalleeText
 	switch {
 	case strings.Contains(t, "os.system"), strings.Contains(t, "os.popen"):
@@ -99,7 +100,88 @@ func fixedProgram(c graph.Call) (program string, ok bool) {
 	if shells[base] || interpreters.MatchString(base) {
 		return "", false
 	}
+	for i, a := range args {
+		if a.Keyword != "" && !procValueKeywords[a.Keyword] {
+			continue
+		}
+		if i == 0 && first.Literal {
+			continue
+		}
+		if valueNames(a.Text, known) {
+			// ["checkout", branch], cwd=repo: a local value the walk did not trace may hold the
+			// caller's data (a callback's parameter, a name destructured from the arguments)
+			return "", false
+		}
+	}
 	return program, true
+}
+
+// procValueKeywords are the keyword arguments of a process call that carry what it runs on
+var procValueKeywords = map[string]bool{"args": true, "cwd": true, "env": true, "input": true, "stdin": true, "executable": true}
+
+// valueNames reports whether an argument's text uses a local value by a bare lower-case name, outside
+// its string literals: not a constant (DATA_DIR, or a name the file binds once to a literal, known),
+// a field (this.repo, self.cwd), a function or a module (path.join, str(...) - their own arguments
+// count), an object key ({ cwd: ... }), a literal word (true, None) or __dirname
+func valueNames(text string, known func(string) bool) bool {
+	t := stripStringLiterals(text)
+	for _, m := range valueName.FindAllStringIndex(t, -1) {
+		name := t[m[0]:m[1]]
+		if m[0] > 0 && t[m[0]-1] == '.' {
+			continue
+		}
+		rest := strings.TrimLeft(t[m[1]:], " \t")
+		if strings.HasPrefix(rest, "(") || strings.HasPrefix(rest, ".") || strings.HasPrefix(rest, ":") && !strings.HasPrefix(rest, "::") {
+			continue
+		}
+		if strings.ToUpper(name) == name || literalWords[name] || known != nil && known(name) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+var (
+	valueName    = regexp.MustCompile(`[A-Za-z_$][\w$]*`)
+	literalWords = map[string]bool{"true": true, "false": true, "null": true, "undefined": true, "nil": true, "None": true, "True": true,
+		"False": true, "__dirname": true, "__filename": true, "this": true, "self": true, "new": true, "await": true, "as": true, "const": true,
+		"str": true, "int": true, "string": true, "number": true}
+)
+
+// stripStringLiterals blanks the text of string literals, keeping what a template's ${...}
+// substitutes: "-C" and 'x' go, `${dir}/x` keeps dir
+func stripStringLiterals(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		q := s[i]
+		if q != '"' && q != '\'' && q != '`' {
+			b.WriteByte(q)
+			continue
+		}
+		b.WriteByte(' ')
+		for i++; i < len(s) && s[i] != q; i++ {
+			switch {
+			case s[i] == '\\':
+				i++
+			case q == '`' && s[i] == '$' && i+1 < len(s) && s[i+1] == '{':
+				depth := 0
+				for i++; i < len(s); i++ {
+					if s[i] == '{' {
+						depth++
+					} else if s[i] == '}' {
+						if depth--; depth == 0 {
+							break
+						}
+					}
+					b.WriteByte(s[i])
+				}
+				b.WriteByte(' ')
+			}
+		}
+		b.WriteByte(' ')
+	}
+	return b.String()
 }
 
 // fixedProcesses returns the programs of the handler's process calls when every one of them is a
@@ -107,7 +189,7 @@ func fixedProgram(c graph.Call) (program string, ok bool) {
 // not fixed or takes the caller's data, when the caller's data goes into a function of the project
 // the graph did not link to (what it runs is unseen), and when the walk did not read every reached
 // function
-func (fl *flow) fixedProcesses() (programs []string, ok bool) {
+func (fl *flow) fixedProcesses(g *graph.Graph) (programs []string, ok bool) {
 	if fl.truncated || fl.procCaller || fl.unlinkedCaller || len(fl.proc) == 0 {
 		return nil, false
 	}
@@ -116,7 +198,7 @@ func (fl *flow) fixedProcesses() (programs []string, ok bool) {
 		if pc.chained {
 			continue
 		}
-		p, fixed := fixedProgram(pc.call)
+		p, fixed := fixedProgram(pc.call, tracedName(g, pc.sym))
 		if !fixed {
 			return nil, false
 		}
@@ -126,4 +208,85 @@ func (fl *flow) fixedProcesses() (programs []string, ok bool) {
 		}
 	}
 	return programs, len(programs) > 0
+}
+
+// fileConstant reports whether a name is one the file binds once to a string literal at its top
+// level and assigns nowhere else: const REPO = "/srv/data", var appDir = "/Applications/Browser.app"
+func fileConstant(g *graph.Graph, file string) func(string) bool {
+	var ls []string
+	read := false
+	return func(name string) bool {
+		if g == nil || g.Files[file] == nil {
+			return false
+		}
+		if _, ok := g.Files[file].Constants[name]; ok {
+			return true
+		}
+		if !read {
+			read = true
+			if b, err := targetfs.ReadGraphFile(g, file); err == nil {
+				ls = strings.Split(string(b), "\n")
+			}
+		}
+		q := regexp.QuoteMeta(name)
+		top := regexp.MustCompile(`^(?:var\s+|const\s+|let\s+)?` + q + `(?:\s*:\s*[\w.\[\]]+|\s+[\w.\[\]*]+)?\s*=\s*["'` + "`" + `]`)
+		any := regexp.MustCompile(`(?:^|[^\w$.])` + q + `\s*(?::?=|\+=)[^=]`)
+		literal, assigned := 0, 0
+		for _, l := range ls {
+			if top.MatchString(l) {
+				literal++
+			}
+			if any.MatchString(l) {
+				assigned++
+			}
+		}
+		return literal == 1 && assigned == 1
+	}
+}
+
+// tracedName reports whether the walk knows where a name in function id comes from: a constant of
+// its file, a parameter of the function (the walk binds what each caller hands it), or a name the
+// function assigns on one line (the walk reads that assignment). A name it binds no such way - a
+// field destructured from the arguments in the body (const { branch } = args), a value assigned
+// over several lines, a loop variable - is not traced.
+func tracedName(g *graph.Graph, id graph.SymbolID) func(string) bool {
+	sym := g.Symbols[id]
+	if sym == nil {
+		return func(string) bool { return false }
+	}
+	constant := fileConstant(g, sym.File)
+	var assigned map[string]bool
+	return func(name string) bool {
+		if constant(name) {
+			return true
+		}
+		for _, n := range paramNames(declaredParams(sym)) {
+			if n == name {
+				return true
+			}
+		}
+		if assigned == nil {
+			assigned = map[string]bool{}
+			if b, err := targetfs.ReadGraphFile(g, sym.File); err == nil {
+				ls := strings.Split(string(b), "\n")
+				for i := sym.Line; i < sym.EndLine && i < len(ls); i++ {
+					m := assignLine.FindStringSubmatch(ls[i])
+					if m == nil || multiLineOpen(m[2]) {
+						continue
+					}
+					for _, n := range strings.Split(m[1], ",") {
+						assigned[strings.TrimSpace(n)] = true
+					}
+				}
+			}
+		}
+		return assigned[name]
+	}
+}
+
+// multiLineOpen reports whether an assignment's value only opens a bracket the next lines close:
+// url = (  - the value is not on this line
+func multiLineOpen(rhs string) bool {
+	t := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(rhs), ";"))
+	return t == "(" || t == "[" || t == "{" || t == "\\" || t == ""
 }

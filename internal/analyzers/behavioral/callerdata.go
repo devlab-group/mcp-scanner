@@ -73,6 +73,24 @@ func paramNames(params []string) []string {
 	return keep
 }
 
+// declaredParams is a symbol's parameter list as behavioral reads it: a parameter that
+// destructures is written as the pattern of every name it binds ("{ city, callback }"), not
+// only the first name, which is all Params keeps in its place
+func declaredParams(s *graph.Symbol) []string {
+	if len(s.ParamBinds) != len(s.Params) {
+		return s.Params
+	}
+	out := make([]string, len(s.Params))
+	for i, p := range s.Params {
+		if b := s.ParamBinds[i]; len(b) != 1 || b[0] != p {
+			out[i] = "{ " + strings.Join(b, ", ") + " }"
+			continue
+		}
+		out[i] = p
+	}
+	return out
+}
+
 // splitParams splits a parameter list at its top-level commas: "{ a, b }, c" is "{ a, b }" and "c"
 func splitParams(list string) []string {
 	var out []string
@@ -379,7 +397,7 @@ func walkFlowFrom(g *graph.Graph, handler graph.SymbolID, reached map[graph.Symb
 		return m[id]
 	}
 	if s := g.Symbols[handler]; s != nil {
-		params := s.Params
+		params := declaredParams(s)
 		if ls := lines(s.File); len(params) == 0 && s.Line >= 1 && s.Line <= len(ls) {
 			// an inline handler whose destructured parameters the graph does not list
 			for _, m := range sigParams.FindAllStringSubmatch(ls[s.Line-1], -1) {
@@ -515,7 +533,7 @@ func walkFlowFrom(g *graph.Graph, handler graph.SymbolID, reached map[graph.Symb
 					m[c.Callee][n], grew = true, true
 				}
 			}
-			binds, bound := bindArgs(c.Args, cs.Params)
+			binds, bound := bindArgs(c.Args, declaredParams(cs))
 			for _, kind := range []struct {
 				m      map[graph.SymbolID]map[string]bool
 				from   map[string]bool
@@ -526,7 +544,7 @@ func walkFlowFrom(g *graph.Graph, handler graph.SymbolID, reached map[graph.Symb
 				}
 				if !bound {
 					// the arguments do not settle which parameter gets what: all of them may
-					for _, n := range paramNames(cs.Params) {
+					for _, n := range paramNames(declaredParams(cs)) {
 						mark(kind.m, n)
 					}
 					continue

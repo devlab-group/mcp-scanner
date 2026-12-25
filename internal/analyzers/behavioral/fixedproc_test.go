@@ -218,10 +218,10 @@ func TestCallerDataIntoAnUnlinkedProjectFunction(t *testing.T) {
 	h := g.Capabilities[0].Handler
 	reached, _ := g.Reachable(h)
 	reached[h] = true
-	if programs, ok := walkFlowFrom(g, h, reached, allParamIdents, false).fixedProcesses(); !ok {
+	if programs, ok := walkFlowFrom(g, h, reached, allParamIdents, false).fixedProcesses(g); !ok {
 		t.Fatalf("fixture: without the unlinked call the walk should see only sw_vers, got %v", programs)
 	}
-	if programs, ok := walkFlowFrom(g, h, reached, allParamIdents, true).fixedProcesses(); ok {
+	if programs, ok := walkFlowFrom(g, h, reached, allParamIdents, true).fixedProcesses(g); ok {
 		t.Fatalf("the caller's data goes into an unlinked project function, but the processes were called fixed: %v", programs)
 	}
 }
