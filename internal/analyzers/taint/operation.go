@@ -67,9 +67,31 @@ func OperationCategory(id language.ID, calleeText string, args []graph.Arg, reso
 		return s.category, true
 	}
 	if s, ok := matchGatedMethodSink(text); ok && importsAny(imports, httpClientImports...) {
-		return s.category, true
+		// get and post keep their file-level check; the other verbs (delete, put, request) are
+		// also Map, cache and router methods, so here they count only on the module itself -
+		// requests.put, axios.delete - since no receiver binding is known
+		if s.text == "get" || s.text == "post" || slices.Contains(httpClientImports, receiverRoot(text)) {
+			return s.category, true
+		}
+	}
+	// the request calls of requestLibrarySink, from the callee text and the file's imports
+	t := strings.Join(strings.Fields(text), "")
+	last := parser.LastSegment(t)
+	js := id == language.JavaScript || id == language.TypeScript
+	switch {
+	case js && nodeHTTPCall.MatchString(t),
+		js && slices.Contains(directCallHTTPModules, t) && importsAny(imports, t),
+		last == "goto" && strings.Contains(t, ".") && importsAny(imports, browserImports...),
+		last == "arun" && strings.Contains(t, ".") && importsAny(imports, crawlerImports...):
+		return "ssrf", true
 	}
 	return "", false
+}
+
+// receiverRoot is the first name of a dotted callee: requests for requests.put
+func receiverRoot(text string) string {
+	root, _, _ := strings.Cut(strings.TrimSpace(text), ".")
+	return root
 }
 
 // childProcessReceiver reports whether a receiver-qualified exec is child_process.exec under a

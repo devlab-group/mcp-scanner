@@ -1995,6 +1995,10 @@ func (c *ctx) handleAssign(pf *parsedFile, file string, tainted map[string]taint
 		var zodResult *zodParseResult
 		if resolved {
 			kind, mult = "transform", 0.85
+		} else if keepsContent(pf.adapter.ID, calleeText) {
+			// value.trim(), line.split(" "), name.lower(), String(x): a built-in that hands back the
+			// same text, trimmed, split or in another case - a known step, not an unfollowed call
+			kind, mult, resolved, detail = "transform", 1, true, contentKeepingDetail
 		} else if mappingGet(calleeText, receiver, args, tainted) {
 			// arguments.get("host", ""), (params.arguments or {}).get("host"): a lookup by a literal
 			// key in the client's own mapping hands back part of what the client sent
@@ -2466,6 +2470,17 @@ func (c *ctx) handleCall(pf *parsedFile, file string, tainted map[string]taintIn
 			sink, sinkFound = matchGatedMethodSink(sinkText)
 		}
 	}
+	if !sinkFound && !resolvedInRepo {
+		// https.get(url), axios(config), page.goto(url), crawler.arun(url=...): request calls the
+		// name tables cannot hold, each only where the file shows the library
+		sink, sinkFound = c.requestLibrarySink(pf.adapter.ID, file, sinkText)
+	}
+	if sinkFound && sink.category == "ssrf" && (sink.text == "request" || sink.text == "stream") &&
+		(pf.adapter.ID == language.JavaScript || pf.adapter.ID == language.TypeScript) {
+		// axios.request({url}), undici.request(url), got.stream(url): JavaScript clients take the
+		// URL or the config first, not the method
+		sink.argIndex = 0
+	}
 	if sinkFound && containerCall {
 		sinkFound = false
 	}
@@ -2526,12 +2541,31 @@ func (c *ctx) handleCall(pf *parsedFile, file string, tainted map[string]taintIn
 				// A sink matched by method name alone whose checked argument is a function
 				// literal is some other API: a URL or a query string is never a closure, while
 				// sync.Once.Do(func() {...}) and errgroup-style Do(fn) take exactly that
-				info, found = mentionsAny(a.Text, tainted, sink.category)
+				an := argNode(n, a, pf.src)
+				checkArg := true
+				if sink.category == "ssrf" {
+					// axios({ method, url, data }), http.request({ host, path, headers }): of a config
+					// object only the field naming where the request goes decides; the caller's value
+					// in the body or a header does not move the request. An object that spreads
+					// another value is read whole, since the spread may carry the url.
+					if field, isObject, spread := urlConfigField(an, pf.src, tainted, sink.category); isObject {
+						_, fieldTainted := mentionsAny(nodeText(field, pf.src), tainted, sink.category)
+						switch {
+						case field != nil && (fieldTainted || !spread):
+							a, an = graph.Arg{Text: field.Utf8Text(pf.src)}, field
+						case !spread:
+							checkArg = false
+						}
+					}
+				}
+				if checkArg {
+					info, found = mentionsAny(a.Text, tainted, sink.category)
+				}
 				if found {
 					// open(locate(name)): the argument is a project function's result, and every
 					// return of that function is cleared for this sink's category - or escapes the
 					// value through the project's own function, which goes to review
-					if cl, rv := c.argCallVerdict(pf, file, argNode(n, a, pf.src), tainted, sink.category); cl {
+					if cl, rv := c.argCallVerdict(pf, file, an, tainted, sink.category); cl {
 						found = false
 					} else if rv != "" && info.review == "" {
 						info.review = rv
@@ -2543,7 +2577,7 @@ func (c *ctx) handleCall(pf *parsedFile, file string, tainted map[string]taintIn
 					found = false
 				}
 				if found && sink.category == "ssrf" {
-					if an := argNode(n, a, pf.src); c.urlHostFixed(pf, file, an, tainted) {
+					if c.urlHostFixed(pf, file, an, tainted) {
 						found = false
 					}
 				}
@@ -2994,6 +3028,11 @@ func callsItselfThroughReceiver(calleeText string, sym *graph.Symbol, file strin
 func (c *ctx) resolveCallee(file, calleeText string) (*graph.Symbol, bool) {
 	name := parser.LastSegment(calleeText)
 	cands := c.idx[name]
+	if len(cands) > 1 {
+		if sym, ok := c.resolveNearby(file, calleeText, cands); ok {
+			return sym, true
+		}
+	}
 	if len(cands) != 1 {
 		return c.resolveByImport(file, cands)
 	}
