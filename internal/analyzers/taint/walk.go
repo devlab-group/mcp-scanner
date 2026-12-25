@@ -1914,6 +1914,44 @@ func unwrapAwait(n *sitter.Node) *sitter.Node {
 	return n
 }
 
+// leadingLiteral is the literal text an expression starts with: "?" for "?" + q, `?${q}` or
+// f"?{q}", "" when it starts with a name or a call
+func leadingLiteral(pf *parsedFile, n *sitter.Node) string {
+	for n != nil {
+		switch n.Kind() {
+		case "binary_expression", "binary_operator":
+			n = n.ChildByFieldName("left")
+			continue
+		case "parenthesized_expression":
+			n = n.NamedChild(0)
+			continue
+		case "interpreted_string_literal", "raw_string_literal", "string", "template_string", "string_literal":
+			for i := range n.ChildCount() {
+				switch ch := n.Child(i); ch.Kind() {
+				case "string_fragment", "string_content", "interpreted_string_literal_content":
+					return ch.Utf8Text(pf.src)
+				case "template_substitution", "interpolation", "escape_sequence":
+					return ""
+				}
+			}
+			if v, ok := parser.LiteralValue(n, pf.src); ok {
+				return v
+			}
+			return ""
+		}
+		return ""
+	}
+	return ""
+}
+
+// hostSettled reports whether a URL variable's value so far leaves the caller no say in its host:
+// untainted, tainted only from what the operator configures (process.env.BASE + path), or tainted
+// by MCP input only in parts already cleared for SSRF (a path on a fixed or configured host)
+func hostSettled(tainted map[string]taintInfo, name string) bool {
+	info, ok := tainted[name]
+	return !ok || info.clearedFor["ssrf"] || !fromMCPInputName(tainted, name)
+}
+
 // augmentedAssignKinds are Python and JavaScript/TypeScript grammar nodes for `x += y`. The walker
 // models these as `x = x + y` so a literal right-hand side preserves existing taint. Go augmented
 // assignments use the plain assignment path and can clear taint, a known fail-open limitation.
@@ -2002,6 +2040,10 @@ func (c *ctx) handleAssign(pf *parsedFile, file string, tainted map[string]taint
 			} else if len(targets) == 1 && c.queryOpenedBefore(pf, file, n, targets[0]) {
 				// url = f"{API}/filings/?ticker={t}"; url += f"&type={kind}": the appended text is in
 				// the query string of a URL on a fixed host
+				info = info.clearFor("ssrf")
+			} else if len(targets) == 1 && strings.HasPrefix(leadingLiteral(pf, rhs), "?") && hostSettled(tainted, targets[0]) {
+				// u := c.baseURL + path; u += "?" + params.Encode(): the appended text opens the query
+				// of a URL whose earlier value carries no SSRF taint, so its host is already settled
 				info = info.clearFor("ssrf")
 			}
 			setTaint(tainted, targets, info, conditional)

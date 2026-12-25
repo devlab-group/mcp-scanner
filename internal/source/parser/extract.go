@@ -1037,7 +1037,10 @@ func tokenAfter(parent, n *sitter.Node) *sitter.Node {
 // calleeNode unwraps parentheses and sequence expressions to find the function
 // in calls such as `(os.system)(cmd)` and TypeScript's `(0, cp.execSync)(cmd)`
 func calleeNode(fn *sitter.Node) *sitter.Node {
-	for fn.Kind() == "parenthesized_expression" || fn.Kind() == "sequence_expression" {
+	for fn.Kind() == "parenthesized_expression" || fn.Kind() == "sequence_expression" || fn.Kind() == "await_expression" {
+		// await fetchJson<T>(url): the TypeScript grammar reads the type arguments as applying to
+		// `await fetchJson`, so the call's function is the await expression; the function called
+		// is what is awaited. (await getClient())(x) awaits a value and calls it - the same name.
 		inner := lastNamedChild(fn)
 		if inner == nil {
 			return fn
