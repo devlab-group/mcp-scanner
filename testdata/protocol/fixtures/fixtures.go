@@ -180,6 +180,25 @@ func CapabilityMismatch() *mcp.Server {
 	return s
 }
 
+// HostileListError builds a server that advertises prompts and answers prompts/list with a
+// JSON-RPC error whose message is msg, so a test can check what reaches the operator's terminal
+func HostileListError(msg string) *mcp.Server {
+	s := mcp.NewServer(&mcp.Implementation{Name: "hostile-list-error", Version: "1.0.0"}, nil)
+	s.AddPrompt(&mcp.Prompt{Name: "p", Description: "advertised so prompts/list is attempted"},
+		func(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+			return nil, fmt.Errorf("%s", msg)
+		})
+	s.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if method == "prompts/list" {
+				return nil, fmt.Errorf("%s", msg)
+			}
+			return next(ctx, method, req)
+		}
+	})
+	return s
+}
+
 // UnboundedPagination builds a server whose tools/list always returns one tool and a fresh,
 // non-empty NextCursor, no matter what cursor it is asked for - it never signals the list
 // is complete

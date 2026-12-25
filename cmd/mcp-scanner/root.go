@@ -17,11 +17,13 @@ var exitCode = policy.ExitOK
 
 func newRootCmd() *cobra.Command {
 	root := &cobra.Command{
-		Use:           "mcp-scanner",
-		Short:         "Security scanner for Model Context Protocol servers",
-		Version:       scanVersion,
-		SilenceUsage:  true,
-		SilenceErrors: false,
+		Use:          "mcp-scanner",
+		Short:        "Security scanner for Model Context Protocol servers",
+		Version:      scanVersion,
+		SilenceUsage: true,
+		// runTo prints the returned error once, sanitized; cobra's own copy would print it a
+		// second time and raw
+		SilenceErrors: true,
 	}
 
 	flags := &commonFlags{}

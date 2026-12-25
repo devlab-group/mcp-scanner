@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"io"
 	"os"
 	"path/filepath"
@@ -286,5 +287,55 @@ func TestCompareFailOnChange(t *testing.T) {
 	}
 	if got := runRoot(t, "compare", a, a, "--fail-on-change"); got != policy.ExitOK {
 		t.Errorf("identical snapshots with --fail-on-change: exit %d, want %d", got, policy.ExitOK)
+	}
+}
+
+// hostileText is what a hostile server puts in an error message: a colour change, an OSC 52
+// clipboard write terminated by BEL, and an erase-line sequence
+const hostileText = "boom\x1b[31mRED\x1b[0m\x1b]52;c;cHduZWQ=\x07\x1b[2KERASED\u009b2J"
+
+// assertNoTerminalControls fails when out carries a raw ESC, BEL or C1 CSI, and checks that the
+// text is still visible in escaped form, so the operator can see what the server sent
+func assertNoTerminalControls(t *testing.T, out string) {
+	t.Helper()
+	if strings.ContainsAny(out, "\x1b\x07\u009b") {
+		t.Fatalf("raw terminal control reached the error stream: %q", out)
+	}
+	if !strings.Contains(out, `boom\x1b[31mRED`) {
+		t.Fatalf("the server text is not shown in escaped form: %q", out)
+	}
+}
+
+// A list call that fails puts the server's error message into the snapshot gap reason, and the
+// capture prints that reason as a warning
+func TestSnapshotWarningsEscapeServerText(t *testing.T) {
+	srv := fixtures.StreamableHTTPServer(fixtures.HostileListError(hostileText))
+	defer srv.Close()
+
+	var stderr bytes.Buffer
+	exitCode = policy.ExitOK
+	t.Cleanup(func() { exitCode = policy.ExitOK })
+	got := runTo(&stderr, func() error {
+		root := newRootCmd()
+		root.SetArgs([]string{"snapshot", "remote", srv.URL, "--transport", "streamable", "--allow-private-networks",
+			"--output", filepath.Join(t.TempDir(), "snap.json")})
+		root.SetOut(io.Discard)
+		root.SetErr(&stderr)
+		return root.Execute()
+	})
+	if got != policy.ExitIncomplete {
+		t.Fatalf("exit code = %d, want %d (the failed list is a gap)", got, policy.ExitIncomplete)
+	}
+	if !strings.Contains(stderr.String(), "warning: prompts/list") {
+		t.Fatalf("no warning for the failed prompts/list: %q", stderr.String())
+	}
+	assertNoTerminalControls(t, stderr.String())
+}
+
+func TestPrintWarningsKeepsOneLinePerWarning(t *testing.T) {
+	var b bytes.Buffer
+	printWarnings(&b, []string{"first\nwarning: forged", "second"})
+	if got := strings.Count(b.String(), "\n"); got != 2 {
+		t.Fatalf("lines = %d, want 2 (a newline in a warning must not forge a line): %q", got, b.String())
 	}
 }

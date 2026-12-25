@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
+	"errors"
 	"io"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/devlab-group/mcp-scanner/internal/policy"
@@ -56,5 +59,38 @@ func TestRunReturnsTheScanOutcomeAsTheExitCode(t *testing.T) {
 				t.Fatalf("exit code = %d, want %d", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestRunEscapesServerTextInErrors(t *testing.T) {
+	t.Cleanup(func() { exitCode = policy.ExitOK })
+	exitCode = policy.ExitOK
+	var stderr bytes.Buffer
+	runTo(&stderr, func() error { return errors.New(`calling "tools/list": ` + hostileText) })
+	assertNoTerminalControls(t, stderr.String())
+}
+
+func TestRunEscapesServerTextInPanics(t *testing.T) {
+	t.Cleanup(func() { exitCode = policy.ExitOK })
+	var stderr bytes.Buffer
+	runTo(&stderr, func() error { panic(hostileText) })
+	first, _, _ := strings.Cut(stderr.String(), "\n")
+	assertNoTerminalControls(t, first)
+}
+
+// The root command silences cobra's own error print, so an error appears once, through runTo
+func TestRootPrintsAnErrorOnce(t *testing.T) {
+	t.Cleanup(func() { exitCode = policy.ExitOK })
+	exitCode = policy.ExitOK
+	var stderr bytes.Buffer
+	runTo(&stderr, func() error {
+		root := newRootCmd()
+		root.SetArgs([]string{"remote", "--no-such-flag"})
+		root.SetOut(io.Discard)
+		root.SetErr(&stderr)
+		return root.Execute()
+	})
+	if got := strings.Count(stderr.String(), "no-such-flag"); got != 1 {
+		t.Fatalf("the error was printed %d times, want once: %q", got, stderr.String())
 	}
 }

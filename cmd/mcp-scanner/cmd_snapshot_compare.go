@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/spf13/cobra"
@@ -41,7 +42,7 @@ func newSnapshotRemoteCmd(flags *commonFlags) *cobra.Command {
 			if err := client.ValidateTransport(transport); err != nil {
 				return failUsage(err)
 			}
-			return captureSnapshot(cmd.Context(), flags, model.Target{Kind: model.TargetRemote, URL: args[0], Transport: transport}, output)
+			return captureSnapshot(cmd.Context(), cmd.ErrOrStderr(), flags, model.Target{Kind: model.TargetRemote, URL: args[0], Transport: transport}, output)
 		},
 	}
 	cmd.Flags().StringVar(&output, "output", "", "write the snapshot here instead of stdout")
@@ -56,7 +57,7 @@ func newSnapshotStdioCmd(flags *commonFlags) *cobra.Command {
 		Args:    cobra.MinimumNArgs(1),
 		PreRunE: rejectUnusedGlobalFlags(snapshotGlobalFlags...),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return captureSnapshot(cmd.Context(), flags, model.Target{Kind: model.TargetStdio, Command: args[0], Args: args[1:]}, output)
+			return captureSnapshot(cmd.Context(), cmd.ErrOrStderr(), flags, model.Target{Kind: model.TargetStdio, Command: args[0], Args: args[1:]}, output)
 		},
 	}
 	cmd.Flags().StringVar(&output, "output", "", "write the snapshot here instead of stdout")
@@ -65,7 +66,7 @@ func newSnapshotStdioCmd(flags *commonFlags) *cobra.Command {
 
 // captureSnapshot uses the same connection settings as a scan. Timeouts, private-network policy,
 // transport selection, and content-fetch switches must not change meaning for a capture.
-func captureSnapshot(ctx context.Context, flags *commonFlags, target model.Target, output string) error {
+func captureSnapshot(ctx context.Context, stderr io.Writer, flags *commonFlags, target model.Target, output string) error {
 	r, err := resolve(flags)
 	if err != nil {
 		return failUsage(err)
@@ -85,9 +86,7 @@ func captureSnapshot(ctx context.Context, flags *commonFlags, target model.Targe
 	}
 
 	unknownGaps := unknownTruncations(ac.Snapshot)
-	for _, w := range unknownGaps {
-		fmt.Fprintf(os.Stderr, "warning: %s\n", w)
-	}
+	printWarnings(stderr, unknownGaps)
 
 	w, closeFn, err := openOutput(output)
 	if err != nil {
@@ -110,6 +109,14 @@ func captureSnapshot(ctx context.Context, flags *commonFlags, target model.Targe
 	}
 	exitCode = policy.ExitOK
 	return nil
+}
+
+// printWarnings writes one line per warning. A gap's reason quotes the server's own error
+// message, so each line is sanitized: raw, it could erase lines or write the clipboard (OSC 52)
+func printWarnings(w io.Writer, warnings []string) {
+	for _, s := range warnings {
+		fmt.Fprintf(w, "warning: %s\n", report.Sanitize(s))
+	}
 }
 
 // unknownTruncations selects capture gaps whose missing item count is unknown. capture uses it
