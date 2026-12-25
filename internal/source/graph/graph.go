@@ -20,14 +20,18 @@ type SymbolID string
 
 // Symbol is a function, method or class definition
 type Symbol struct {
-	ID         SymbolID   `json:"id"`
-	Kind       SymbolKind `json:"kind"`
-	Name       string     `json:"name"`
-	Receiver   string     `json:"receiver,omitempty"` // method receiver type, or enclosing class
-	File       string     `json:"file"`
-	Line       int        `json:"line"`
-	EndLine    int        `json:"end_line"`
-	Params     []string   `json:"params,omitempty"`
+	ID       SymbolID   `json:"id"`
+	Kind     SymbolKind `json:"kind"`
+	Name     string     `json:"name"`
+	Receiver string     `json:"receiver,omitempty"` // method receiver type, or enclosing class
+	File     string     `json:"file"`
+	Line     int        `json:"line"`
+	EndLine  int        `json:"end_line"`
+	Params   []string   `json:"params,omitempty"`
+	// ParamBinds is, aligned with Params, every name each parameter binds; nil when each binds
+	// only its own name. A JavaScript/TypeScript parameter that destructures ({ city, callback })
+	// keeps its place in Params under its first name and binds them all here.
+	ParamBinds [][]string `json:"param_binds,omitempty"`
 	Doc        string     `json:"doc,omitempty"`        // docstring or leading comment, best-effort
 	Decorators []string   `json:"decorators,omitempty"` // raw decorator/annotation source text
 	// DecoratorArgs holds parsed decorator, annotation or attribute arguments,
@@ -170,6 +174,26 @@ type File struct {
 	// tool := mcp.NewTool("status", mcp.WithDescription(...)) - so a registration that passes the
 	// name, s.AddTool(tool, handler), can read the tool's name and description from that call
 	ToolDescriptors []LocalCall `json:"tool_descriptors,omitempty"`
+	// ToolObjects are JavaScript/TypeScript object literals that read as an MCP tool: a name, an
+	// input schema and a function under a handler key - { name: "x", inputSchema: ..., handler:
+	// async (args) => ... } - whether passed to addTool or listed for a low-level server
+	ToolObjects []ToolObject `json:"tool_objects,omitempty"`
+}
+
+// ToolObject is one object literal that declares a tool: where it is, its name and description
+// as written, and its handler - the line of an inline function, or a name
+type ToolObject struct {
+	Line        int    `json:"line"`
+	EndLine     int    `json:"end_line"`
+	Name        string `json:"name"`
+	NameLiteral bool   `json:"name_literal"`
+	Desc        string `json:"desc,omitempty"`
+	DescLiteral bool   `json:"desc_literal,omitempty"`
+	// DescKey is set when the object has a description key at all: one whose value is read
+	// neither as a literal nor as a name is unknown, not empty
+	DescKey     bool   `json:"desc_key,omitempty"`
+	HandlerLine int    `json:"handler_line,omitempty"`
+	HandlerName string `json:"handler_name,omitempty"`
 }
 
 // Graph is the whole-tree symbol table, call graph and MCP capability list

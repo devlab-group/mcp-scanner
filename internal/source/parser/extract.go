@@ -255,10 +255,67 @@ func paramNamesOf(id language.ID, n *sitter.Node, src []byte) []string {
 	if n.Kind() == "identifier" {
 		return []string{n.Utf8Text(src)}
 	}
+	if id == language.JavaScript || id == language.TypeScript {
+		// ({ url, root = path.resolve(".") }) binds url and root, never path: the first name the
+		// pattern binds keeps the parameter's place; the default value's names are not parameters.
+		// Every name it binds is in the symbol's ParamBinds.
+		if pattern := DestructuringPattern(n); pattern != nil {
+			if names := bindingNames(pattern, src); len(names) > 0 {
+				return names[:1]
+			}
+			return []string{"<pattern>"}
+		}
+	}
 	if s := firstIdentifier(n, src); s != "" {
 		return []string{s}
 	}
 	return nil
+}
+
+// DestructuringPattern is the object or array pattern a JavaScript/TypeScript parameter
+// destructures - also under a TypeScript parameter's pattern field and a JavaScript default
+// (`{ url, timeout = 5 } = {}`) - or nil for a parameter that is one name
+func DestructuringPattern(n *sitter.Node) *sitter.Node {
+	for k := 0; n != nil && k < 4; k++ {
+		switch n.Kind() {
+		case "object_pattern", "array_pattern":
+			return n
+		case "assignment_pattern":
+			n = n.ChildByFieldName("left")
+		default:
+			n = n.ChildByFieldName("pattern")
+		}
+	}
+	return nil
+}
+
+// paramBinds is, for each name paramNames returns, every name that parameter binds: the name
+// itself, or each name of a JavaScript/TypeScript destructuring pattern ({ city, callback } binds
+// both, while paramNames keeps only city in its place)
+func paramBinds(id language.ID, list *sitter.Node, src []byte) [][]string {
+	if list == nil {
+		return nil
+	}
+	if list.Kind() == "identifier" {
+		return [][]string{{list.Utf8Text(src)}}
+	}
+	cursor := list.Walk()
+	defer cursor.Close()
+	var out [][]string
+	for _, ch := range list.NamedChildren(cursor) {
+		child := ch
+		names := paramNamesOf(id, &child, src)
+		if id == language.JavaScript || id == language.TypeScript {
+			if pattern := DestructuringPattern(&child); pattern != nil && len(names) == 1 {
+				out = append(out, bindingNames(pattern, src))
+				continue
+			}
+		}
+		for _, n := range names {
+			out = append(out, []string{n})
+		}
+	}
+	return out
 }
 
 // firstIdentifier finds a parameter's own name by depth-first search,

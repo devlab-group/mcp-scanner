@@ -105,13 +105,20 @@ func (*Analyzer) Analyze(ctx context.Context, target model.Target, ac *analyzer.
 			}
 			return broad
 		}
-		fixedOf := func() ([]string, bool) { return broadOf().fixedProcesses() }
+		fixedOf := func() ([]string, bool) {
+			programs, ok := broadOf().fixedProcesses(g)
+			if ok && nestedEffect(g, handler, broadReached, catProcess) {
+				// a callback the walk does not read starts a process: not every one is known fixed
+				return nil, false
+			}
+			return programs, ok
+		}
 		// whether a credential goes only to the service it is named for is judged on the same
 		// cautious walk
 		name := source.DisplayName(cap)
 		ownOf := func(credNames []string) ([]string, string, bool) {
 			fl := broadOf()
-			if fl.unlinkedCaller || fl.unlinkedCred() {
+			if fl.unlinkedCaller || fl.unlinkedCred() || nestedEffect(g, handler, broadReached, catNetwork) {
 				return nil, "", false
 			}
 			return ownService(g, fl, broadReached, credNames, name)
@@ -501,11 +508,16 @@ const collapseAt = 3
 // credential sources: a shared helper that attaches the server's own token to every request makes
 // each tool's finding the same fact. The kept finding names every tool that shares it. Tools
 // registered in test code and tools of the released server are not the same fact: they collapse
-// only among their own kind, so a test's finding never stands in for the server's.
+// only among their own kind, so a test's finding never stands in for the server's. Findings
+// judged differently are not the same fact either: they collapse only with the same triage and
+// severity, so three tools signing in to their own service (context) never stand in for a fourth
+// that hands the same key to the caller's address.
 func collapseSharedCredential(fs []model.Finding, hits [][]string, ships []shipping.State) []model.Finding {
 	type key struct {
 		rule, hits string
 		ship       shipping.State
+		triage     model.Triage
+		severity   model.Severity
 	}
 	groups := map[key][]int{}
 	for i, f := range fs {
@@ -514,7 +526,7 @@ func collapseSharedCredential(fs []model.Finding, hits [][]string, ships []shipp
 		}
 		h := append([]string(nil), hits[i]...)
 		sort.Strings(h)
-		k := key{f.RuleID, strings.Join(h, ","), ships[i]}
+		k := key{f.RuleID, strings.Join(h, ","), ships[i], f.Triage, f.Severity}
 		groups[k] = append(groups[k], i)
 	}
 	drop := map[int]bool{}

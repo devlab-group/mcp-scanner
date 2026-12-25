@@ -579,7 +579,16 @@ func (c *ctx) seedFor(sym *graph.Symbol) map[string]taintInfo {
 	if capRec.Form == "jsonrpc" {
 		filled = c.jsonrpcFilledParams(capRec, sym)
 	}
+	var framework, unsettled map[string]bool
+	if strings.HasPrefix(capRec.Form, "descriptor") {
+		framework, unsettled = c.frameworkContextParams(sym)
+	}
 	for _, name := range names {
+		if framework[name] {
+			// a tool object's handler takes the framework's context beside the arguments, first
+			// or second: (args, context), (ctx, args), (_input, extra)
+			continue
+		}
 		if filled != nil {
 			if p, ok := position[name]; ok && !filled[p] {
 				// callTool(params.name, params.arguments) with opts = {} left to its default: only
@@ -624,10 +633,75 @@ func (c *ctx) seedFor(sym *graph.Symbol) map[string]taintInfo {
 			}
 			info.review = review
 		}
+		if unsettled[name] && info.review == "" {
+			// run: async (ctx) => ...: a framework may hand its context object, the client's
+			// arguments, or both in one
+			info.review = "the tool object's handler names this parameter like a framework's context (ctx, context, options, ...) and has no other parameter that is plainly the arguments; whether it carries the client's arguments or the framework's own data decides between a real issue and noise"
+		}
+		if capRec.Form == "descriptor_export" && info.review == "" {
+			// a tool object that nothing in the tree registers or lists: the package exports it,
+			// and the application that imports it decides whether a client reaches it
+			info.review = "the handler belongs to a tool object that no registration or tool list in this tree serves - the package only exports it; whether an application exposes it to MCP clients, and how, decides between a real issue and noise"
+		}
 		seed[name] = info
 	}
 	c.seeded[sym.ID] = true
 	return seed
+}
+
+// frameworkParam names a parameter a tool object's framework fills with its own context, not with
+// the client's arguments
+var frameworkParam = regexp.MustCompile(`^_?(?:ctx|context|extra|signal|abortSignal|toolCallId|callId|session|server|deps|logger|log|env|runtime|options|opts)$`)
+
+// frameworkContextParams are the parameters of a tool object's handler that its framework fills
+// with its own context: a parameter that is one name, not a destructuring pattern, named like a
+// context (ctx, context, extra, ...), beside another parameter that is not - (args, context),
+// (ctx, args). A field of the destructured arguments ({ context, namespace }: a kubectl context
+// the caller picks) is the caller's, and so is the only parameter ((options)), and every
+// parameter when all of them are named like a context ((options, context): the names do not
+// settle which one carries the arguments). Those are seeded, but unsettled: which role they have
+// is for a person to read.
+func (c *ctx) frameworkContextParams(sym *graph.Symbol) (skip, unsettled map[string]bool) {
+	pf, node := c.defNodeFor(sym)
+	if pf == nil || node == nil {
+		return nil, nil
+	}
+	list := parser.ParamList(node)
+	if list == nil {
+		return nil, nil
+	}
+	type param struct {
+		name      string
+		framework bool
+	}
+	var params []param
+	for i := range list.NamedChildCount() {
+		p := list.NamedChild(i)
+		if p == nil || strings.Contains(p.Kind(), "comment") {
+			continue
+		}
+		var one param
+		if parser.DestructuringPattern(p) == nil {
+			if bs := parser.ParamBindings(pf.adapter.ID, p, pf.src); len(bs) == 1 {
+				one = param{bs[0], frameworkParam.MatchString(bs[0])}
+			}
+		}
+		params = append(params, one)
+	}
+	skip, unsettled = map[string]bool{}, map[string]bool{}
+	for i, p := range params {
+		if !p.framework {
+			continue
+		}
+		unsettled[p.name] = true
+		for j, q := range params {
+			if j != i && !q.framework {
+				skip[p.name], unsettled[p.name] = true, false
+				break
+			}
+		}
+	}
+	return skip, unsettled
 }
 
 // handlerDeclaresParams reports whether sym's own definition declares at least one
@@ -709,6 +783,11 @@ func (c *ctx) paramBindingNames(sym *graph.Symbol) ([]string, map[string]int) {
 func (c *ctx) laterParamRole(sym *graph.Symbol, cp graph.Capability) (skip bool, review string) {
 	f := c.g.Files[sym.File]
 	if f == nil || (f.Language != string(language.TypeScript) && f.Language != string(language.JavaScript)) {
+		return false, ""
+	}
+	if strings.HasPrefix(cp.Form, "descriptor") {
+		// a tool object's frameworks order the handler's parameters either way, (args, context)
+		// or (ctx, args): which one is the framework's own is read from its name (seedHandler)
 		return false, ""
 	}
 	// Only when the first parameter is plainly the arguments object, ({ url, page }, extra): other
@@ -2855,11 +2934,21 @@ func (c *ctx) fixedHostArgs(pf *parsedFile, file string, call *sitter.Node, sym 
 		return seed
 	}
 	call = unwrapAwait(call)
+	// each argument clears the parameter it binds (get_json(url=FIXED_URL, label=term) clears
+	// url, not label), and only a parameter that one argument alone binds: what **kwargs
+	// collects, or a destructured parameter's fields, is not one value a fixed host describes
+	bound := c.boundParams(sym, args)
+	patterns := c.paramPatterns(sym)
+	binders := map[int]int{}
+	for _, j := range bound {
+		binders[j]++
+	}
 	for i, a := range args {
-		if i >= len(sym.Params) {
-			break
+		j := bound[i]
+		if j < 0 || binders[j] != 1 || j < len(patterns) && patterns[j] != nil {
+			continue
 		}
-		info, ok := seed[sym.Params[i]]
+		info, ok := seed[sym.Params[j]]
 		if !ok {
 			continue
 		}
@@ -2878,7 +2967,7 @@ func (c *ctx) fixedHostArgs(pf *parsedFile, file string, call *sitter.Node, sym 
 				info.review = rv
 			}
 		}
-		seed[sym.Params[i]] = info
+		seed[sym.Params[j]] = info
 	}
 	return seed
 }
@@ -2957,7 +3046,7 @@ func seedFromArgs(sym *graph.Symbol, args []graph.Arg, tainted map[string]taintI
 // func CallProcedure(proc string, args ...string), def run(cmd, *argv) or function f(a, ...rest)
 // sends every argument from the variadic position on to that one parameter
 func (c *ctx) seedArgs(sym *graph.Symbol, args []graph.Arg, tainted map[string]taintInfo, step model.FlowStep, mult float64) map[string]taintInfo {
-	seed := seedFromArgs(sym, args, tainted, step, mult)
+	seed := c.seedFromArgsBound(sym, args, tainted, step, mult)
 	if sym == nil || len(args) <= len(sym.Params) {
 		return seed
 	}

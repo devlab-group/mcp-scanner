@@ -335,6 +335,7 @@ func Discover(g *graph.Graph) {
 
 	reqHandlers.emit(g)
 	discoverJSONRPC(g, idx, callsByFile)
+	discoverToolObjects(g, idx, mcpTree)
 
 	sort.SliceStable(g.Capabilities, func(i, j int) bool {
 		a, b := g.Capabilities[i], g.Capabilities[j]

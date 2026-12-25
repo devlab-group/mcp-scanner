@@ -1,6 +1,8 @@
 package parser
 
 import (
+	"context"
+	"reflect"
 	"sort"
 	"testing"
 
@@ -80,5 +82,60 @@ func TestParamBindings_Destructured(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A destructured JavaScript/TypeScript parameter keeps its place under the first name it binds,
+// never a name from a default value
+func TestParamNamesOfAPatternSkipsDefaults(t *testing.T) {
+	res, err := ParseFile(context.Background(), language.ByID(language.TypeScript), "a.ts",
+		[]byte("import path from \"node:path\";\nfunction convert({ url, root = path.resolve(\".\") }: any, extra: string) { return url + root + extra; }\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range res.Symbols {
+		if s.Name == "convert" {
+			if len(s.Params) != 2 || s.Params[0] != "url" || s.Params[1] != "extra" {
+				t.Fatalf("params %v, want [url extra]", s.Params)
+			}
+			return
+		}
+	}
+	t.Fatal("no convert symbol")
+}
+
+// A destructured parameter binds every name of its pattern in ParamBinds, also under a JavaScript
+// default object (K19); a plain list has none
+func TestParamBindsOfPatterns(t *testing.T) {
+	for _, c := range []struct {
+		id        language.ID
+		file, src string
+		params    []string
+		binds     [][]string
+	}{
+		{language.TypeScript, "a.ts", "async function handle({ city, callback }: any, extra: string) { return city + callback + extra; }\n",
+			[]string{"city", "extra"}, [][]string{{"city", "callback"}, {"extra"}}},
+		{language.JavaScript, "a.js", "const T = 5;\nasync function handle({ url, timeout = T } = {}) { return url + timeout; }\n",
+			[]string{"url"}, [][]string{{"url", "timeout"}}},
+		{language.JavaScript, "a.js", "async function handle(url, timeout = 5) { return url + timeout; }\n",
+			[]string{"url", "timeout"}, nil},
+	} {
+		res, err := ParseFile(context.Background(), language.ByID(c.id), c.file, []byte(c.src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var found bool
+		for _, s := range res.Symbols {
+			if s.Name != "handle" {
+				continue
+			}
+			found = true
+			if !reflect.DeepEqual(s.Params, c.params) || !reflect.DeepEqual(s.ParamBinds, c.binds) {
+				t.Errorf("%s: params %v binds %v, want %v %v", c.src, s.Params, s.ParamBinds, c.params, c.binds)
+			}
+		}
+		if !found {
+			t.Fatalf("%s: no handle symbol", c.src)
+		}
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"path"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/devlab-group/mcp-scanner/internal/source/graph"
@@ -168,7 +169,7 @@ func ownService(g *graph.Graph, fl *flow, reached map[graph.SymbolID]bool, credN
 	}
 	// every request is addressed to a fixed or configured origin
 	for _, nc := range fl.net {
-		if !ownAddress(g, fl, nc, body) {
+		if !ownAddress(g, fl, nc, body, reached) {
 			return nil, "", false
 		}
 	}
@@ -221,43 +222,108 @@ func ownService(g *graph.Graph, fl *flow, reached map[graph.SymbolID]bool, credN
 	return hosts, named, true
 }
 
-// ownAddress reports whether a network call is addressed to a fixed or configured origin: the
-// address starts with one (addrStart), or it is a name the function assigns from, or a call to, a
-// project function every return of which does
-func ownAddress(g *graph.Graph, fl *flow, nc netCall, body func(graph.SymbolID) []string) bool {
+// localName reports whether text is one bare name of a local value: lower-case letters in it, so
+// not a constant (API, BASE_URL), and no field of an object (self.base_url, config.url). Where
+// such a name starts is known only from an assignment the function makes
+func localName(text string) bool {
+	t := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(text), ";"))
+	return t != "" && identWord.FindString(t) == t && strings.ToUpper(t) != t
+}
+
+// ownAddress reports whether a network call is addressed to a fixed or configured origin
+func ownAddress(g *graph.Graph, fl *flow, nc netCall, body func(graph.SymbolID) []string, reached map[graph.SymbolID]bool) bool {
 	addr := strings.TrimSpace(addressOf(nc))
 	if addr == "" {
 		return false
 	}
-	caller := fl.effectiveCaller(nc.sym)
-	if addrStart(addr, caller) == "own" {
-		return true
+	return ownExpr(g, fl, nc.sym, nc.call.File, addr, body, reached, 0)
+}
+
+// configRoots are the objects whose fields hold the server's configuration (self.base_url,
+// config.url, process.env.API), not data it received
+var configRoots = map[string]bool{"self": true, "this": true, "cls": true, "config": true, "cfg": true, "conf": true, "settings": true,
+	"options": true, "opts": true, "env": true, "process": true, "os": true, "app": true, "client": true}
+
+// ownExpr reports whether an address expression in function id starts with a fixed or configured
+// origin, reading every name it starts with back to where the walk sees it bound: a constant of
+// the file by its value, a local name through the one line that assigns it, a parameter through
+// what every call from the reached functions hands it. A field or an item of data the server
+// received (img.url, item["link"]) is not its own address, nor is a name bound in no way the walk
+// reads: a callback's parameter, a field destructured in the body, a value assigned over several
+// lines or more than one way.
+func ownExpr(g *graph.Graph, fl *flow, id graph.SymbolID, file, expr string, body func(graph.SymbolID) []string, reached map[graph.SymbolID]bool, depth int) bool {
+	e := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(expr), ";"))
+	e = strings.TrimSpace(strings.TrimPrefix(e, "await "))
+	if e == "" || depth > 3 {
+		return false
 	}
-	expr := addr
-	if identWord.FindString(addr) == addr {
-		// url = build_url(...): what the function assigns the name from
-		expr = ""
-		for _, l := range body(nc.sym) {
-			if m := assignLine.FindStringSubmatch(l); m != nil && strings.TrimSpace(m[1]) == addr {
-				if expr != "" && expr != strings.TrimSpace(m[2]) {
-					return false // assigned more than one way
+	caller := fl.effectiveCaller(id)
+	if f := g.Files[file]; f != nil && localName(e) {
+		if v, ok := f.Constants[e]; ok {
+			// base_url = "https://api.zotero.org" at the top of the file: its value is the address
+			e = strconv.Quote(v)
+		}
+	}
+	if localName(e) {
+		// a name that holds the caller's data may still hold an address that starts with the
+		// server's own origin (url = build_url(path, q=city)): where it starts is read back
+		if paramOf(g, id, e) {
+			return ownParam(g, fl, id, e, body, reached, depth)
+		}
+		// the function's own body first, then the functions around it (a client factory's
+		// const base = live ? LIVE_BASE : SANDBOX_BASE read in its nested request function), then
+		// the top level of the file
+		for _, scope := range assignScopes(g, id, body) {
+			rhs := ""
+			for _, l := range scope.lines {
+				if m := assignLine.FindStringSubmatch(l); m != nil && strings.TrimSpace(m[1]) == e {
+					if rhs != "" && rhs != strings.TrimSpace(m[2]) {
+						return false // assigned more than one way
+					}
+					rhs = strings.TrimSpace(m[2])
 				}
-				expr = strings.TrimSpace(m[2])
+			}
+			if rhs == "" {
+				continue
+			}
+			if multiLineOpen(rhs) {
+				return false
+			}
+			return ownExpr(g, fl, scope.id, file, rhs, body, reached, depth+1)
+		}
+		return false
+	}
+	// the name an address starts with: f"{base}/x", `${base}/x`, base + "/x", item["link"], img.url
+	start := e
+	for _, p := range []string{"f\"{", "f'{", "`${"} {
+		if strings.HasPrefix(e, p) {
+			start = e[len(p):]
+		}
+	}
+	if lead := leadIdent.FindString(start); lead != "" {
+		first := identWord.FindString(lead)
+		rest := strings.TrimSpace(start[len(lead):])
+		if localName(first) && !configRoots[first] && !caller[first] && !strings.HasPrefix(rest, "(") {
+			if strings.Contains(lead, ".") || strings.HasPrefix(rest, "[") {
+				return false // a field or an item of data the server received
+			}
+			if start != e || strings.HasPrefix(rest, "+") || rest == "" {
+				if !ownExpr(g, fl, id, file, first, body, reached, depth+1) {
+					return false
+				}
+				return addrStart(strings.Replace(e, first, "BASE", 1), caller) == "own"
 			}
 		}
-		if expr == "" {
-			return false
-		}
-		switch addrStart(expr, caller) {
-		case "own":
-			return true
-		case "caller":
-			return false
-		}
+	}
+	switch addrStart(e, caller) {
+	case "own":
+		return true
+	case "caller":
+		return false
 	}
 	// the address is one call to a project function, and every return of it starts with a fixed
 	// or configured origin: build_url(path, q=city)
-	m := singleCall.FindStringSubmatch(expr)
+	m := singleCall.FindStringSubmatch(e)
 	if m == nil {
 		return false
 	}
@@ -265,7 +331,7 @@ func ownAddress(g *graph.Graph, fl *flow, nc netCall, body func(graph.SymbolID) 
 	if name == nil {
 		return false
 	}
-	for _, c := range g.CallsFrom(nc.sym) {
+	for _, c := range g.CallsFrom(id) {
 		if c.Callee == "" || !strings.HasSuffix(strings.TrimSpace(c.CalleeText), name[1]) {
 			continue
 		}
@@ -276,11 +342,107 @@ func ownAddress(g *graph.Graph, fl *flow, nc netCall, body func(graph.SymbolID) 
 				continue
 			}
 			returns++
-			if addrStart(m[1], fl.effectiveCaller(c.Callee)) != "own" {
+			if !ownExpr(g, fl, c.Callee, c.File, m[1], body, reached, depth+1) {
 				return false
 			}
 		}
 		return returns > 0
 	}
 	return false
+}
+
+// ownParam reports whether every call to function id from the reached functions hands its
+// parameter name an address that starts with a fixed or configured origin; a parameter no reached
+// call is seen handing anything is not settled
+func ownParam(g *graph.Graph, fl *flow, id graph.SymbolID, name string, body func(graph.SymbolID) []string, reached map[graph.SymbolID]bool, depth int) bool {
+	sym := g.Symbols[id]
+	if sym == nil {
+		return false
+	}
+	params := paramNames(declaredParams(sym))
+	idx := -1
+	for i, p := range params {
+		if p == name {
+			idx = i
+		}
+	}
+	if idx < 0 {
+		return false
+	}
+	seen := 0
+	for from := range reached {
+		for _, c := range g.CallsFrom(from) {
+			if c.Callee != id {
+				continue
+			}
+			var arg *graph.Arg
+			pos := 0
+			for i := range c.Args {
+				a := &c.Args[i]
+				if a.Keyword != "" {
+					if a.Keyword == name {
+						arg = a
+					}
+					continue
+				}
+				if pos == idx && arg == nil {
+					arg = a
+				}
+				pos++
+			}
+			if arg == nil || !ownExpr(g, fl, from, c.File, arg.Text, body, reached, depth+1) {
+				return false
+			}
+			seen++
+		}
+	}
+	return seen > 0
+}
+
+// paramOf reports whether name is a parameter of function id
+func paramOf(g *graph.Graph, id graph.SymbolID, name string) bool {
+	if sym := g.Symbols[id]; sym != nil {
+		for _, n := range paramNames(declaredParams(sym)) {
+			if n == name {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// assignScope is a run of source lines a name may be assigned in, and the function they belong to
+type assignScope struct {
+	id    graph.SymbolID
+	lines []string
+}
+
+// assignScopes are where a local name of function id may be bound: its own body, the bodies of
+// the functions of its file that enclose it (innermost first), and the file's top-level lines
+func assignScopes(g *graph.Graph, id graph.SymbolID, body func(graph.SymbolID) []string) []assignScope {
+	sym := g.Symbols[id]
+	out := []assignScope{{id, body(id)}}
+	if sym == nil {
+		return out
+	}
+	var outer []*graph.Symbol
+	for _, s := range g.Symbols {
+		if s != nil && s.ID != id && s.File == sym.File && s.Kind != graph.KindClass && s.Line <= sym.Line && s.EndLine >= sym.EndLine && (s.Line < sym.Line || s.EndLine > sym.EndLine) {
+			outer = append(outer, s)
+		}
+	}
+	sort.Slice(outer, func(i, j int) bool { return outer[i].EndLine-outer[i].Line < outer[j].EndLine-outer[j].Line })
+	for _, s := range outer {
+		out = append(out, assignScope{s.ID, body(s.ID)})
+	}
+	if b, err := targetfs.ReadGraphFile(g, sym.File); err == nil {
+		var top []string
+		for _, l := range strings.Split(string(b), "\n") {
+			if l != "" && l[0] != ' ' && l[0] != '\t' {
+				top = append(top, l)
+			}
+		}
+		out = append(out, assignScope{id, top})
+	}
+	return out
 }

@@ -81,3 +81,41 @@ func TestServiceLabel(t *testing.T) {
 		}
 	}
 }
+
+// An address read from data the server received - a field of an API response handed to a helper
+// - is not the server's own address, even when every fixed host in the code is the service's;
+// a helper whose every caller hands it the service's own address still is
+func TestOwnServiceAddressFromReceivedData(t *testing.T) {
+	const helper = "\ndef _get(url):\n    return requests.get(url, headers={\"Zotero-API-Key\": os.environ[\"ZOTERO_API_KEY\"]}).text\n"
+	for _, c := range []struct {
+		name, body string
+		want       model.Triage
+	}{
+		{"a link from the response handed to a helper",
+			"    items = requests.get(\"https://api.zotero.org/items/top\", headers={\"Zotero-API-Key\": os.environ[\"ZOTERO_API_KEY\"]}).json()\n    out = []\n    for it in items:\n        link = it[\"links\"][\"self\"]\n        out.append(_get(link))\n    return \"\".join(out)",
+			""},
+		{"a field of a received object handed to a helper",
+			"    page = requests.get(\"https://api.zotero.org/items/top\", headers={\"Zotero-API-Key\": os.environ[\"ZOTERO_API_KEY\"]}).json()\n    return _get(page.next_url)",
+			""},
+		// control
+		{"the helper handed only the service's address",
+			"    return _get(f\"https://api.zotero.org/items?q={q}\")",
+			model.TriageContext},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			res := run(t, testutil.WriteTree(t, map[string]string{"server.py": pyTool(helper, c.body)}))
+			var f *model.Finding
+			for i := range res.Findings {
+				if res.Findings[i].RuleID == "behavioral.credential_exfiltration_mismatch" {
+					f = &res.Findings[i]
+				}
+			}
+			if f == nil {
+				t.Fatalf("no credential finding: %+v", res.Findings)
+			}
+			if c.want == "" && f.Triage == model.TriageContext || c.want != "" && f.Triage != c.want {
+				t.Fatalf("triage %q (%s), want %q (empty: anything but context)", f.Triage, f.TriageReason, c.want)
+			}
+		})
+	}
+}
