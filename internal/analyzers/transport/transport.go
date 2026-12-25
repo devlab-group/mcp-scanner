@@ -224,6 +224,39 @@ var testPath = regexp.MustCompile(`(^|/)(tests?|__tests__|spec|specs)/|\.(test|s
 // examplePath matches example and demo code shipped beside a server
 var examplePath = regexp.MustCompile(`(^|/)(examples?|demos?|samples?)/`)
 
+// standInPath matches code that stands in for a server in tests and evaluations: evals, fixtures,
+// testdata, e2e, benchmark and *-tests folders (the folders taint's notShippedDir reads as not
+// shipped, plus integration-tests and the like), and fake_, mock_, stub_ and dummy_ files
+var standInPath = regexp.MustCompile(`(^|/)(e2e|evals?|fixtures?|__fixtures__|testdata|test_data|benchmarks?|[\w.]+[-_](tests?|e2e))/|(^|/)(fake|mock|stub|dummy)[-_][^/]*$`)
+
+// deployFile matches the files that start a server where it is deployed, as taint's rule reads them
+var deployFile = regexp.MustCompile(`^(?:Dockerfile(?:[.-].*)?|.*\.dockerfile|(?:docker-)?compose(?:[.-][\w.-]*)?\.ya?ml|smithery\.ya?ml|Procfile)$`)
+
+// servedOutsideStandIns reports whether the repository registers MCP capabilities outside test and
+// stand-in code: then an endpoint under evals/ or fixtures/ is scaffolding beside that server
+func (a *analysis) servedOutsideStandIns() bool {
+	for _, c := range a.g.Capabilities {
+		if !testPath.MatchString(c.File) && !standInPath.MatchString(c.File) {
+			return true
+		}
+	}
+	return false
+}
+
+// deployStarts reports whether a deploy file at the repository root or in the package directory
+// names the file: a Dockerfile, compose file or Procfile that runs fixtures/demo_server.py ships it
+func (a *analysis) deployStarts(scope, file string) bool {
+	base := path.Base(file)
+	for _, dir := range []string{"", scope} {
+		for _, name := range a.r.list(dir) {
+			if deployFile.MatchString(name) && strings.Contains(a.rawFile(path.Join(dir, name)), base) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // manifests mark the root of one package, the scope of one server in a monorepo
 var manifests = []string{"package.json", "pyproject.toml", "setup.py", "setup.cfg", "go.mod", "requirements.txt"}
 
@@ -282,9 +315,15 @@ func (a *analysis) groups() []endpointGroup {
 	}
 	sort.Strings(paths)
 	var out []endpointGroup
+	servedElsewhere := a.servedOutsideStandIns()
 	for _, p := range paths {
 		fx := a.facts[p]
 		if testPath.MatchString(p) {
+			continue
+		}
+		if standInPath.MatchString(p) && servedElsewhere && !a.deployStarts(a.scopeOf(p), p) {
+			// a fake upstream under fixtures/, an eval harness's server, an integration-test server:
+			// test scaffolding beside the repository's own server, which no deploy file starts
 			continue
 		}
 		ep, dispatch, ok := a.endpointOf(p, fx)
@@ -400,6 +439,52 @@ func (a *analysis) guardFiles(p, dispatch string) []string {
 	return list
 }
 
+// ownedFiles are the files whose tool registrations belong to an endpoint's own server: the
+// endpoint file, its dispatch module, and every local module they import, however deep. Only for
+// Python, JavaScript and TypeScript, whose local imports name files; nil elsewhere (Go: a
+// package is its whole folder), which weighs the whole package as before.
+func (a *analysis) ownedFiles(grp endpointGroup) map[string]bool {
+	gf := a.g.Files[grp.file]
+	if gf == nil {
+		return nil
+	}
+	switch language.ID(gf.Language) {
+	case language.Python, language.JavaScript, language.TypeScript:
+	default:
+		return nil
+	}
+	out := map[string]bool{grp.file: true}
+	frontier := []string{grp.file}
+	if grp.dispatch != "" {
+		out[grp.dispatch] = true
+		frontier = append(frontier, grp.dispatch)
+	}
+	for len(frontier) > 0 && len(out) < 2000 {
+		var next []string
+		for _, f := range frontier {
+			for _, q := range a.localImports(f) {
+				mods := []string{q}
+				if path.Base(q) == "__init__.py" {
+					// importing a Python package may load any module in it (pkgutil, reflection)
+					for p := range a.g.Files {
+						if path.Dir(p) == path.Dir(q) && strings.HasSuffix(p, ".py") {
+							mods = append(mods, p)
+						}
+					}
+				}
+				for _, m := range mods {
+					if !out[m] {
+						out[m] = true
+						next = append(next, m)
+					}
+				}
+			}
+		}
+		frontier = next
+	}
+	return out
+}
+
 // localImports resolves a file's imports of other files in the tree: relative JavaScript and
 // TypeScript imports, and Python imports of modules that exist in the tree
 func (a *analysis) localImports(p string) []string {
@@ -502,7 +587,7 @@ func (a *analysis) findings() []model.Finding {
 		if grp.jsonrpc {
 			extra = uniqStrings([]string{grp.file, grp.dispatch})
 		}
-		pw := a.capabilityPower(grp.scope, extra)
+		pw := a.capabilityPower(grp.scope, extra, grp.file, a.ownedFiles(grp))
 		var unconditional, conditional []authSite
 		for _, s := range grp.auth {
 			if s.Conditional {

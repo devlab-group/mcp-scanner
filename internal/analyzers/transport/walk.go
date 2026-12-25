@@ -37,6 +37,9 @@ var pyAuthNames = map[string]bool{
 	"BearerAuthProvider": true, "JWTVerifier": true, "StaticTokenVerifier": true, "RemoteAuthProvider": true,
 	"OAuthProxy": true, "HTTPBearer": true, "APIKeyHeader": true, "AuthenticationMiddleware": true,
 	"BearerAuthBackend": true, "RequireAuthMiddleware": true, "BearerTokenAuth": true, "OAuthProvider": true,
+	// the MCP SDK's own: AuthSettings needs a token verifier or an authorization server provider,
+	// and the SDK then refuses every request to the endpoint without a valid bearer token
+	"AuthSettings": true,
 }
 
 // pyNetworkTransports are the FastMCP transport names that serve over HTTP
@@ -89,6 +92,8 @@ func (s *scan) js(f *file, fx *facts, n *sitter.Node) {
 		s.headerPair(f, fx, n)
 	case "string":
 		s.markerString(f, fx, n)
+	case "if_statement":
+		s.jsKeyCheck(f, fx, n)
 	}
 }
 
@@ -197,7 +202,17 @@ func (s *scan) jsCall(f *file, fx *facts, n *sitter.Node) {
 	}
 }
 
-// jsListen reads server.listen(port, host, cb) and server.listen({port, host})
+// socketName is a variable that names a unix socket or a named pipe (socketPath, bridgeSocket,
+// cfg.ipcPath, PIPE_NAME, udsPath); a name that also says port (wsSocketPort) holds a port
+var socketName = regexp.MustCompile(`(?i)(sock|pipe|ipc|uds)`)
+
+func socketPathName(expr string) bool {
+	last := strings.ToLower(parser.LastSegment(expr))
+	return socketName.MatchString(last) && !strings.Contains(last, "port")
+}
+
+// jsListen reads server.listen(port, host, cb), server.listen({port, host}) and the local forms
+// server.listen(path) and server.listen({path})
 func (s *scan) jsListen(f *file, fx *facts, n *sitter.Node, args []*sitter.Node) {
 	// Node's http.Server binds every interface when no host is given; fastify binds localhost
 	absent := bindAll
@@ -213,9 +228,21 @@ func (s *scan) jsListen(f *file, fx *facts, n *sitter.Node, args []*sitter.Node)
 	switch first.Kind() {
 	case "object":
 		host = f.objectField(first, "host", "hostname")
+		// listen({ path }) opens a unix socket or a named pipe; Node ignores path when port is given
+		if p := f.objectField(first, "path"); p != nil && host == nil && f.objectField(first, "port") == nil {
+			fx.listens = append(fx.listens, listenSite{f.site(n, "listens on the local socket "+strings.TrimSpace(f.text(p))), bindLocal})
+			return
+		}
 	case "string", "template_string":
 		if v, ok := f.lit(first); ok && !numeric(v) {
 			fx.listens = append(fx.listens, listenSite{f.site(n, "listens on the local path "+v), bindLocal})
+			return
+		}
+	case "identifier", "member_expression":
+		// a path held in a variable: its value, or a name that says it is a socket or a pipe
+		v := f.evalJS(first, 0)
+		if (v.state == valLiteral && !v.partial && v.value != "" && !numeric(v.value)) || (v.state != valLiteral && socketPathName(f.text(first))) {
+			fx.listens = append(fx.listens, listenSite{f.site(n, "listens on the local socket "+strings.TrimSpace(f.text(first))), bindLocal})
 			return
 		}
 	}
@@ -373,6 +400,13 @@ func (s *scan) pyCall(f *file, fx *facts, n *sitter.Node) {
 			fx.originChecks = append(fx.originChecks, f.site(n, "tests the request's Origin header"))
 		}
 	case pyAuthNames[last]:
+		if last == "AuthSettings" && (insideAnyFunction(n, functionKinds[f.lang]) || f.underNonTransportCondition(n)) {
+			// the SDK's OAuth counts where the server is built, at module level, always or whenever
+			// it serves HTTP (if http_mode:). Set up in one opt-in mode (if universal:), or inside a
+			// function - often after "if not enabled: return" or called only when configured - it
+			// leaves the default mode without it, and the default decides.
+			break
+		}
 		fx.auth = append(fx.auth, authSite{f.site(n, callee+"()"), f.conditional(n)})
 	}
 }
@@ -581,7 +615,7 @@ var rejection = regexp.MustCompile(`(?i)\b40[13]\b|unauthori[sz]ed|forbidden|com
 // refused nearby without it: a header that only picks whose token to use (the caller's, else the
 // server's own) authenticates nobody
 func (f *file) headerAuth(fx *facts, n *sitter.Node, header string) {
-	if !f.rejectsNear(n) {
+	if !f.rejectsNear(n) || f.fallsBackToEnv(n) {
 		return
 	}
 	fx.auth = append(fx.auth, authSite{f.site(n, "reads the "+header+" request header and refuses the request without it"), f.conditional(n)})
