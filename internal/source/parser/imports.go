@@ -94,6 +94,11 @@ func joinDotted(module, name string) string {
 	if module == "" {
 		return name
 	}
+	if strings.HasSuffix(module, ".") {
+		// from . import tasks is .tasks, from .. import tasks is ..tasks: the dots are the
+		// module, not a separator
+		return module + name
+	}
 	return module + "." + name
 }
 

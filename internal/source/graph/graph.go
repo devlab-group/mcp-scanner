@@ -176,8 +176,21 @@ type File struct {
 	ToolDescriptors []LocalCall `json:"tool_descriptors,omitempty"`
 	// ToolObjects are JavaScript/TypeScript object literals that read as an MCP tool: a name, an
 	// input schema and a function under a handler key - { name: "x", inputSchema: ..., handler:
-	// async (args) => ... } - whether passed to addTool or listed for a low-level server
+	// async (args) => ... } - whether passed to addTool or listed for a low-level server - and
+	// Python constructor records of a tool: ToolSpec(name="x", input_schema=..., handler=fn)
 	ToolObjects []ToolObject `json:"tool_objects,omitempty"`
+	// ObjectMembers maps each top-level const object of a JavaScript/TypeScript file (one binding,
+	// never reassigned) to the functions its keys hold - { handler: getFigmaData } is
+	// "getFigmaData", an inline function is "@<line>" - so a call tool.handler(params) can be
+	// resolved to the function the key names
+	ObjectMembers map[string]map[string]string `json:"object_members,omitempty"`
+	// ReExports are a JavaScript/TypeScript file's re-exports from relative paths, exported name ->
+	// "path#name" (export { getFigmaDataTool } from "./get-figma-data-tool.js"): a barrel file
+	ReExports map[string]string `json:"re_exports,omitempty"`
+	// DynamicImports are the dotted module names a Python file that calls importlib.import_module
+	// or __import__ spells as string literals - _TOOL_MODULES = ("pkg.tools.notes", ...) - the
+	// modules it loads at run time without an import statement
+	DynamicImports []string `json:"dynamic_imports,omitempty"`
 }
 
 // ToolObject is one object literal that declares a tool: where it is, its name and description
@@ -194,6 +207,9 @@ type ToolObject struct {
 	DescKey     bool   `json:"desc_key,omitempty"`
 	HandlerLine int    `json:"handler_line,omitempty"`
 	HandlerName string `json:"handler_name,omitempty"`
+	// Ctor is the constructor a Python record is built with (ToolSpec, StructuredTool), so
+	// registration can tell an MCP server's own record from an agent framework's tool
+	Ctor string `json:"ctor,omitempty"`
 }
 
 // Graph is the whole-tree symbol table, call graph and MCP capability list
