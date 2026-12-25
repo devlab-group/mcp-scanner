@@ -1,6 +1,6 @@
 module github.com/devlab-group/mcp-scanner
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/hillu/go-yara/v4 v4.3.4
