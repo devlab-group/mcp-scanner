@@ -56,7 +56,12 @@ The scanner recognizes these forms:
   per loop site;
 - factory calls and Go-style functional options;
 - low-level list and dispatch request handlers;
-- cross-file definitions and aliased imports.
+- cross-file definitions and aliased imports;
+- objects with a name, an input schema and a handler, handed to a registration
+  call or kept in an array the server lists and dispatches by name;
+- Python tool records (`ToolSpec(name=..., handler=...)`) and classes with a
+  name, a schema and a `run` or `execute` method, when the MCP code reaches them;
+- a handler built by a call to the project's own function.
 
 Literal names and descriptions are preserved. Supported string forms include
 plain and triple-quoted strings, Python implicit concatenation in parentheses,
@@ -73,7 +78,8 @@ constants within the same file:
 - Rust: a `const` or `static` of type `&str`, with no other `const` or `static`
   in the file declaring the same name.
 
-Constants are not resolved across files.
+Constants are not resolved across files, except a JavaScript or TypeScript tool
+name that one file of the project defines.
 
 Decorator and annotation arguments supply the name and description. If a name
 argument is absent, empty or `None`, the scanner uses the function's name. The
@@ -135,6 +141,17 @@ Negated claims are handled separately. A description such as "never makes a
 network request" contradicts observed network behavior instead of declaring
 it. Contradictions produce stronger findings than silence, using a bounded
 word-window heuristic.
+
+Some findings are recorded as context at `LOW`, because the action is no
+surprise:
+
+- the tool is registered in test or evaluation code of a tree that has a
+  server elsewhere;
+- every program the handler starts is fixed and gets none of the caller's data;
+- the credential goes only to the service it is named for.
+
+A Python handler that collects every secret of the environment by name reads
+credentials.
 
 Behavioral findings use `STATIC` evidence. Reachability proves that calls are
 available from the handler, not that a particular value flows between them.

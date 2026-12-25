@@ -84,6 +84,7 @@ dispatching `tools/call` counts as an endpoint.
 |---|---|
 | `transport.network_exposed` | The endpoint listens on every interface, or on a named address reachable from its network, and the server's package has no authentication check. |
 | `transport.browser_reachable` | The endpoint allows every origin and the package has no authentication check. This counts even on localhost, because the page runs in the user's own browser. |
+| `transport.dns_rebinding` | The endpoint listens only on localhost, the package has no authentication check, and nothing checks the Host or Origin header. |
 
 No `browser_reachable` finding is reported when the server tests the request's
 Origin and refuses other sites, or when Starlette `allow_origin_regex` only
@@ -99,6 +100,29 @@ A `browser_reachable` finding also goes to needs_review when two things are true
 
 Those transports reject the "simple" request a page can send without a
 preflight.
+
+A `dns_rebinding` finding starts at needs_review, or context when the tools
+reach nothing. These count as protection:
+
+- a check of the Host or Origin header in the server's code;
+- the TypeScript SDK's `createMcpExpressApp`, `createMcpHonoApp`, its host and
+  origin validation middleware, or `enableDnsRebindingProtection` with allowed
+  hosts or origins;
+- the defaults of Python FastMCP, go-sdk and mcp-go on a localhost address,
+  unless the code turns them off.
+
+## What counts for an endpoint
+
+- **Tools.** Those of its own server: registered in its file or in the local
+  modules it imports. When none is found that way, the whole package counts.
+- **Credentials.** Those read in code the server loads. A release script or a
+  test harness the server never imports does not count.
+- **Local sockets.** A unix socket or a named pipe is not the network.
+- **Scaffolding.** An endpoint in evaluation, fixture or test folders beside
+  the repository's own server is not read, unless a deployment file starts it.
+- **The caller's own key.** A server that requires a key from the caller on
+  every request is authenticated. One that falls back to the owner's key when
+  the caller sends none is not.
 
 ## Limitations
 
@@ -116,5 +140,5 @@ preflight.
 - **Tool reach.** It is the catalogues' view of the code. A cloud SDK call the
   catalogues do not know counts only through the credentials the server
   reads.
-- **DNS rebinding.** A localhost endpoint that checks neither Host nor Origin
-  is not reported yet.
+- **DNS rebinding.** The SDK defaults are those of current releases. A server
+  pinned to an older SDK without the default protection is not reported.

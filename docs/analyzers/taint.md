@@ -19,7 +19,9 @@ raw sockets, SQL injection, dynamic code loading, unsafe deserialization, and
 server-side template injection.
 
 SQL sinks inspect the query argument, not later bound values. Template sinks
-inspect the configured argument for each recognized API; for example,
+inspect the configured argument for each recognized API. The template source of
+jinja2, Mako, Tornado, Django and Cheetah is one; values passed to `render()`
+are not. As another example,
 `template.New` inspects its name argument. A parameterized SQL query
 is allowed, while concatenating untrusted text into the query is reported.
 
@@ -101,8 +103,7 @@ resolved repository function, all matching parameters form one seed and tracing
 continues. Each distinct seed shape is traced, up to eight per symbol.
 
 Python and JavaScript/TypeScript augmented assignments preserve existing taint.
-Go augmented assignments use the plain assignment path and can clear it, so a
-flow such as `tainted += "literal"` may be missed and produce `SAFE`.
+So do Go's and Java's `+=`.
 
 An unresolved call conservatively propagates taint to its result with reduced
 confidence and adds an unresolved step to the evidence path. This favors a
@@ -123,7 +124,9 @@ are classified more precisely:
 3. Python `shell=True` or Node `shell: true`: `HIGH`.
 4. Literal non-shell program with a later tainted argument:
    `argument_injection`, `MEDIUM`.
-5. Unknown program: command injection at reduced confidence.
+5. A positional argument that `rg`, `git`, `rsync`, `scp`, `sftp` or `pandoc`
+   can read as an option that runs another program: `argument_injection`, `HIGH`.
+6. Unknown program: command injection at reduced confidence.
 
 The classifier recognizes shell paths, Windows `.exe` names, clustered flags
 such as `-lc`, and `env NAME=value sh -c ...`. A literal `--` before a tainted
@@ -151,13 +154,19 @@ matching rules. Generic methods are ignored when they resolve to an in-repo
 helper.
 
 A bare `get` or `post` method counts as an SSRF sink when its receiver is
-recognized as an HTTP client from `axios`, `httpx`, `aiohttp`, or `requests`.
+recognized as an HTTP client, such as one from `axios`, `httpx`, `aiohttp`, or
+`requests`. So do `put`, `patch`, `delete`, `head`, `request` and `stream`.
 The scanner recognizes the module itself (`httpx.get`), a client constructed
 at the call site (`httpx.AsyncClient().get`), and clients assigned in the same
 file. Assignments include `client = httpx.AsyncClient()`, `async with
 aiohttp.ClientSession() as session`, `const api = axios.create()`, and class
 fields. Importing an HTTP client alone does not make a dict, `Map`, or
 response object's `get` method a sink.
+
+Page navigation of a headless browser, the fetch calls of crawling and scraping
+libraries, Node's `http` and `https`, and direct `axios(url)` and `got(url)`
+calls are request sinks too. Of an options object only the URL, base URL, host
+or hostname decides.
 
 ## SSRF
 A URL that starts with literal text of the form `/word` (`` `/repositories/${ws}/pulls` ``,
@@ -253,7 +262,8 @@ Known limitations include:
 - at most eight distinct tainted-parameter combinations are traced per symbol;
 - values selected by a tainted collection key are treated as untainted;
 - appending to a field or nested collection does not taint that collection;
-- argv stored in a variable cannot be inspected element by element;
+- argv stored in a variable is inspected element by element only in simple
+  forms, such as one Node array with pushes after it;
 - recognized decoders undo a clearance because they can reintroduce path
   syntax; unrecognized decoders, such as Java's `URLDecoder.decode`, may leave
   the clearance in place;
@@ -275,4 +285,4 @@ through `os.Root` and use the same size and parse-time limits as source parsing.
 Vulnerable, fixed, benign, and holdout fixtures under `testdata/source/taint`
 and `evals/` cover cross-file flows, process API distinctions, sanitizers,
 containment checks, destructuring, callbacks, unknown calls, and most sink
-categories. Server-side template injection has no dedicated fixture.
+categories.
