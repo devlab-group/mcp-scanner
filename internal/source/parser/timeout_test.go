@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/devlab-group/mcp-scanner/internal/cputime"
 	"github.com/devlab-group/mcp-scanner/internal/source/language"
 )
 
@@ -115,7 +116,7 @@ func TestParseFile_TreePastTheDepthLimitIsALimit(t *testing.T) {
 func TestBudgetCountsCPUTimeNotWaiting(t *testing.T) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	if _, ok := threadCPU(); !ok {
+	if _, ok := cputime.Thread(); !ok {
 		t.Skip("thread CPU time is not available on this platform; the budget uses wall time here")
 	}
 	parseDeadline = 50 * time.Millisecond

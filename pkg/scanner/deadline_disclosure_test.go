@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/devlab-group/mcp-scanner/internal/cputime"
 	"github.com/devlab-group/mcp-scanner/pkg/model"
 )
 
@@ -35,5 +36,53 @@ func TestDeadlineIsReportedForAnAlreadyPartialAnalyzer(t *testing.T) {
 		if a.Analyzer == "slow" && !strings.Contains(strings.Join(a.Warnings, ";"), "deadline") {
 			t.Fatalf("slow analyzer warnings do not mention the deadline: %v", a.Warnings)
 		}
+	}
+}
+
+type cpuFake struct{ fake }
+
+func (cpuFake) CPUBound() {}
+
+func scanCPUFake(t *testing.T, timeout time.Duration, fn func(context.Context)) *model.ScanResult {
+	t.Helper()
+	if _, ok := cputime.Thread(); !ok {
+		t.Skip("thread CPU time is unavailable here")
+	}
+	a := cpuFake{fake{"cpu", func(ctx context.Context) model.AnalyzerResult {
+		fn(ctx)
+		return okResult("cpu")
+	}}}
+	res, err := newScanner(a).Scan(context.Background(), srcTarget(), Options{AnalyzerTimeout: timeout})
+	if err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	return res
+}
+
+// Time a CPU-bound analyzer spends waiting for a busy machine is not its own work
+func TestWaitingDoesNotCutACPUBoundAnalyzer(t *testing.T) {
+	res := scanCPUFake(t, 200*time.Millisecond, func(ctx context.Context) {
+		time.Sleep(400 * time.Millisecond)
+	})
+	if res.Status != model.StatusCompleted {
+		t.Fatalf("status = %s, limits %v", res.Status, res.Coverage.LimitsHit)
+	}
+}
+
+func TestCPUTimeCutsACPUBoundAnalyzer(t *testing.T) {
+	res := scanCPUFake(t, 20*time.Millisecond, func(ctx context.Context) {
+		for ctx.Err() == nil {
+		}
+	})
+	if res.Status != model.StatusPartial || !strings.Contains(strings.Join(res.Coverage.LimitsHit, ";"), "analyzer deadline") {
+		t.Fatalf("status = %s, limits %v", res.Status, res.Coverage.LimitsHit)
+	}
+}
+
+// The clock still ends a CPU-bound analyzer that waits far past its limit
+func TestWallClockStillBoundsACPUBoundAnalyzer(t *testing.T) {
+	res := scanCPUFake(t, 20*time.Millisecond, func(ctx context.Context) { <-ctx.Done() })
+	if res.Status != model.StatusPartial {
+		t.Fatalf("status = %s, want PARTIAL", res.Status)
 	}
 }

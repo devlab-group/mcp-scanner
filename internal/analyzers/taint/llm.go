@@ -15,16 +15,23 @@ import (
 var llmCall = regexp.MustCompile(`\bchat\.completions\.create\s*\(|\bcompletions\.create\s*\(|\bmessages\.create\s*\(|\bresponses\.create\s*\(|\bgenerate_?[cC]ontent\s*\(|\bgenerateText\s*\(|\bstreamText\s*\(|\bgenerateObject\s*\(|\blitellm\.a?completion\s*\(|\bollama\.(?:chat|generate)\s*\(|\bChatCompletion\.create\s*\(`)
 
 // llmStep returns the step of a path whose value is a language model's answer: the step's own call
-// is a completion request, or it is a project function whose body makes one
-func llmStep(g *graph.Graph, path []model.FlowStep) (string, bool) {
+// is a completion request, or it is a project function whose body makes one. asks keeps the answer
+// per symbol, which many paths share.
+func llmStep(g *graph.Graph, asks map[string]bool, path []model.FlowStep) (string, bool) {
 	for _, st := range path[1:] {
 		if st.Kind != "transform" && st.Kind != "unknown" {
 			continue
 		}
-		if llmCall.MatchString(st.Symbol + "(") {
-			return st.Symbol, true
+		yes, known := asks[st.Symbol]
+		if !known {
+			yes = llmCall.MatchString(st.Symbol + "(")
+			if !yes {
+				body := uniqueFunctionBody(g, parser.LastSegment(st.Symbol))
+				yes = body != "" && llmCall.MatchString(body)
+			}
+			asks[st.Symbol] = yes
 		}
-		if body := uniqueFunctionBody(g, parser.LastSegment(st.Symbol)); body != "" && llmCall.MatchString(body) {
+		if yes {
 			return st.Symbol, true
 		}
 	}

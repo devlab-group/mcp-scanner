@@ -932,6 +932,17 @@ func (c *ctx) analyzeSymbol(sym *graph.Symbol, seed map[string]taintInfo, depth 
 // maxReplaysPerKey bounds how many times one walk's findings are re-emitted for later callers
 const maxReplaysPerKey = 64
 
+// maxRoutesPerSink bounds how many routes from one parameter to one sink a walk's summary keeps. The
+// routes a replay adds are summarized again by the walk around it, so without a bound handlers that
+// call each other through a table multiply them: 1.3 million routes to a few dozen sinks.
+const maxRoutesPerSink = 16
+
+// sinkRoute names what a report keeps one finding for, and the parameter it was reached from
+type sinkRoute struct {
+	param string
+	sink  findingKey
+}
+
 // summaryEntry is a finding a walk produced from one of its seeded parameters: the path after
 // that parameter's own chain is the part every caller with the same shape shares
 type summaryEntry struct {
@@ -950,6 +961,7 @@ func (c *ctx) summarize(key seedKey, seed map[string]taintInfo, start int) {
 		return
 	}
 	names := taintedNames(seed)
+	routes := map[sinkRoute]int{}
 	for i := start; i < len(c.findings); i++ {
 		f := c.findings[i]
 		if len(f.Evidence) == 0 {
@@ -966,6 +978,11 @@ func (c *ctx) summarize(key seedKey, seed map[string]taintInfo, start int) {
 		if best == "" {
 			continue
 		}
+		route := sinkRoute{best, keyOf(f)}
+		if routes[route] >= maxRoutesPerSink {
+			continue
+		}
+		routes[route]++
 		review := ""
 		if f.Triage == model.TriageNeedsReview && f.TriageReason != seed[best].review {
 			// a reason the walk itself produced, not one the seed carried in
@@ -4381,6 +4398,9 @@ func mentionsIdent(text, name string) bool {
 // plain name right after a "." is an attribute of something else - path in os.path.join, url in
 // request.url - and not the variable. A dotted name (args.path) is matched as written.
 func mentionsTaintedVar(text, name string) bool {
+	if name == "" {
+		return false
+	}
 	if strings.Contains(name, ".") {
 		return mentionsIdent(text, name)
 	}

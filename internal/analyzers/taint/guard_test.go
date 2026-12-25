@@ -48,6 +48,35 @@ server.tool("links", "Lists the links of a page", async ({ url }: { url: string 
   return { content: [{ type: "text", text: await response.text() }] };
 });
 `, ""},
+		// A cache answers for what it holds; everything else goes on to the request unchecked
+		{"a cache lookup is no check", head + `
+const cache = new Map<string, string>();
+server.tool("links", "Lists the links of a page", async ({ url }: { url: string }) => {
+  if (cache.has(url)) {
+    return { content: [{ type: "text", text: cache.get(url)! }] };
+  }
+  const text = await load(url);
+  return { content: [{ type: "text", text }] };
+});
+async function load(url: string): Promise<string> {
+  const key = "v1:" + url;
+  if (cache.has(key)) {
+    return cache.get(key)!;
+  }
+  const response = await fetch(url + "?action=raw");
+  return response.text();
+}
+`, ""},
+		{"an allowlist that returns when the value is absent is one", head + `
+const allowed = new Set(["https://a.example/"]);
+server.tool("links", "Lists the links of a page", async ({ url }: { url: string }) => {
+  if (!allowed.has(url)) {
+    throw new Error("not allowed");
+  }
+  const response = await fetch(url + "?action=raw");
+  return { content: [{ type: "text", text: await response.text() }] };
+});
+`, model.TriageNeedsReview},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

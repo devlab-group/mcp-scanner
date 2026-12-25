@@ -10,11 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime"
 	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/devlab-group/mcp-scanner/internal/cputime"
 	"github.com/devlab-group/mcp-scanner/pkg/analyzer"
 	"github.com/devlab-group/mcp-scanner/pkg/model"
 )
@@ -41,7 +43,8 @@ type Options struct {
 	Probes           analyzer.ProbeLevel
 	AllowedToolCalls []string
 
-	// Timeout bounds the whole scan; AnalyzerTimeout bounds each analyzer
+	// Timeout bounds the whole scan; AnalyzerTimeout bounds each analyzer. For an
+	// analyzer.CPUBound one it is CPU time, with wallFactor times as much on the clock behind it.
 	Timeout         time.Duration
 	AnalyzerTimeout time.Duration
 
@@ -68,6 +71,9 @@ type Options struct {
 // where the same work takes longer on the clock - does not cut an analyzer short and change what
 // the scan reports. An analyzer that still reaches it is reported PARTIAL with a warning.
 const DefaultAnalyzerTimeout = 5 * time.Minute
+
+// wallFactor is how many times its CPU-time limit an analyzer.CPUBound analyzer may take on the clock
+const wallFactor = 4
 
 // DiscoveryFailedPrefix starts per-analyzer Scan errors when target preparation fails. API
 // frontends use it to recognize messages that may contain host or caller-supplied paths.
@@ -306,7 +312,7 @@ func (s *Scanner) runOne(ctx context.Context, a analyzer.Analyzer, target model.
 		res.Duration = res.FinishedAt.Sub(started)
 	}()
 
-	actx, cancel := context.WithTimeout(ctx, timeout)
+	actx, spentCPU, cancel := analyzerContext(ctx, a, timeout)
 	defer cancel()
 
 	scoped := *ac
@@ -328,6 +334,9 @@ func (s *Scanner) runOne(ctx context.Context, a analyzer.Analyzer, target model.
 	if actx.Err() != nil && res.Status != model.AnalyzerFailed {
 		if ctx.Err() == nil && errors.Is(actx.Err(), context.DeadlineExceeded) {
 			note := fmt.Sprintf("analyzer deadline (%s) reached before it finished: results are incomplete and can differ between runs on a slower or busier machine", timeout)
+			if spentCPU() {
+				note = fmt.Sprintf("analyzer deadline (%s of CPU time) reached before it finished: results are incomplete and can differ between runs on a slower machine", timeout)
+			}
 			res.Warnings = append(res.Warnings, "analyzer deadline reached before it finished")
 			res.Coverage.LimitsHit = append(res.Coverage.LimitsHit, note)
 		} else {
@@ -338,6 +347,27 @@ func (s *Scanner) runOne(ctx context.Context, a analyzer.Analyzer, target model.
 		}
 	}
 	return res
+}
+
+// analyzerContext bounds one analyzer by timeout: on the clock, or in CPU time for an
+// analyzer.CPUBound one, which must then run on the calling goroutine. spentCPU reports whether the
+// CPU-time limit is what ended the context.
+func analyzerContext(ctx context.Context, a analyzer.Analyzer, timeout time.Duration) (actx context.Context, spentCPU func() bool, cancel func()) {
+	if _, ok := a.(analyzer.CPUBound); ok {
+		runtime.LockOSThread()
+		wall, stop := context.WithTimeout(ctx, wallFactor*timeout)
+		if c, ok := cputime.WithLimit(wall, timeout); ok {
+			return c, c.Spent, func() {
+				c.Close()
+				stop()
+				runtime.UnlockOSThread()
+			}
+		}
+		stop()
+		runtime.UnlockOSThread()
+	}
+	actx, stop := context.WithTimeout(ctx, timeout)
+	return actx, func() bool { return false }, stop
 }
 
 // selfExcused reports whether an analyzer opted out rather than failed.

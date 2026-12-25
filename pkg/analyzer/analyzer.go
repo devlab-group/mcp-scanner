@@ -32,6 +32,14 @@ type Applicable interface {
 	AppliesTo(kind model.TargetKind) bool
 }
 
+// CPUBound is implemented by analyzers that compute and never wait on a network, a process or
+// another analyzer. The scanner then counts their timeout in CPU time, so a busy machine does not
+// cut them short. Such an analyzer must do its work, and poll ctx.Err, on the goroutine Analyze was
+// called on.
+type CPUBound interface {
+	CPUBound()
+}
+
 // Describer lets an analyzer document itself for `mcp-scanner analyzers`
 type Describer interface {
 	Describe() Description

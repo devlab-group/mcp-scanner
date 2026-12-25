@@ -48,6 +48,9 @@ var (
 
 func (*Analyzer) Name() string { return name }
 
+// CPUBound has the scanner count this analyzer's timeout in CPU time
+func (*Analyzer) CPUBound() {}
+
 func (*Analyzer) AppliesTo(kind model.TargetKind) bool {
 	return kind == model.TargetSource || kind == model.TargetPackage
 }

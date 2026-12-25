@@ -185,6 +185,7 @@ func classify(g *graph.Graph, fs []model.Finding) ([]model.Finding, int) {
 	}
 	r := newReachIndex(g)
 	screen, screenKnown := "", false
+	asksModel := map[string]bool{}
 	guards := &guardIndex{root: g.Root, files: map[string][]string{}, g: g, callee: map[graph.SymbolID]calleeGuardResult{}}
 	for i := range fs {
 		f := &fs[i]
@@ -218,7 +219,7 @@ func classify(g *graph.Graph, fs []model.Finding) ([]model.Finding, int) {
 				// The walker already sent it to review, with its own reason
 				break
 			}
-			if step, ok := llmStep(g, f.Evidence[0].Path); ok && original.AtLeast(model.SeverityHigh) {
+			if step, ok := llmStep(g, asksModel, f.Evidence[0].Path); ok && original.AtLeast(model.SeverityHigh) {
 				// text-to-SQL: the question goes into a prompt and the model's answer reaches the sink
 				f.Triage, f.TriageReason = model.TriageNeedsReview, fmt.Sprintf(
 					"the value reaching the sink is a language model's output (%s), written from the argument rather than the argument itself; what the model can be steered into writing, and what the sink may do, decides between a real issue and noise", step)
