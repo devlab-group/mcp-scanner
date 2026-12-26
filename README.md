@@ -200,7 +200,8 @@ Treat exit code 3 as a pipeline failure. It means the scan did not finish.
   Java and Rust
 - Mismatch between what a tool says it does and what its handler reaches
 - HTTP endpoints that other machines or web pages can call without credentials,
-  including through DNS rebinding
+  including through DNS rebinding, and through a port that the project's own
+  `docker run` command or compose file publishes
 - Dependency vulnerabilities, read from npm, pnpm and yarn lockfiles among
   others, and package contents, without running install scripts
 - Optional sandboxed confirmation of static findings
@@ -238,6 +239,7 @@ its sandbox.
 - [Release notes for v1.2.0](docs/release-notes/v1.2.0.md)
 - [Release notes for v1.3.0](docs/release-notes/v1.3.0.md)
 - [Release notes for v1.4.0](docs/release-notes/v1.4.0.md)
+- [Release notes for v1.4.1](docs/release-notes/v1.4.1.md)
 
 ## Development
 
