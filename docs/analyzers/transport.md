@@ -47,6 +47,17 @@ request is sent.
 
   A check installed only under a condition on a credential is marked optional,
   for example `if (API_KEY) app.use(...)`.
+- **Deployment recipes.** A container has to listen on every interface inside,
+  so the port mapping decides who can reach the server. These are read:
+  - `docker run`, `podman run` and `nerdctl run` commands in the code blocks of
+    Markdown files, including commands split over several lines;
+  - compose files: `ports` (short and long form), `environment`, `command`,
+    `network_mode: host`, anchors and merge keys, and the defaults in
+    `${VAR:-default}`;
+  - Dockerfiles: `ENV`, `EXPOSE`, `CMD` and `ENTRYPOINT` of the last stage.
+
+  `-p 8000:8000` and `"8000:8000"` publish on every interface of the host.
+  `-p 127.0.0.1:8000:8000` stays on the machine.
 
 ## What the tools can do
 
@@ -84,6 +95,7 @@ dispatching `tools/call` counts as an endpoint.
 |---|---|
 | `transport.network_exposed` | The endpoint listens on every interface, or on a named address reachable from its network, and the server's package has no authentication check. |
 | `transport.browser_reachable` | The endpoint allows every origin and the package has no authentication check. This counts even on localhost, because the page runs in the user's own browser. |
+| `transport.published_port` | The code does not open the endpoint by itself, but the project's own `docker run` command, compose file or image does, and no authentication check that this start turns on was found. |
 | `transport.dns_rebinding` | The endpoint listens only on localhost, the package has no authentication check, and nothing checks the Host or Origin header. |
 
 No `browser_reachable` finding is reported when the server tests the request's
@@ -111,6 +123,22 @@ reach nothing. These count as protection:
 - the defaults of Python FastMCP, go-sdk and mcp-go on a localhost address,
   unless the code turns them off.
 
+A `published_port` finding goes to needs_review in three cases:
+
+- the address the server listens on inside the container could not be read;
+- a token check exists, and the recipe does not set the token;
+- only the image is open: it serves HTTP on every interface, and no command of
+  the project says how to publish its port. This one is at most MEDIUM.
+
+When the code itself listens on every interface, `network_exposed` is reported
+and the recipe is added to it as evidence. These stay silent:
+
+- a port published on a loopback address;
+- `docker run -i` without a published port;
+- the ports of other services, such as a database in the same compose file;
+- compose files for tests and CI;
+- a recipe that requires the token, such as `${TOKEN:?set a token}`.
+
 ## What counts for an endpoint
 
 - **Tools.** Those of its own server: registered in its file or in the local
@@ -137,6 +165,13 @@ reach nothing. These count as protection:
     the server's routes.
   - A named middleware that is registered under a condition is not seen as
     optional.
+- **Recipes.**
+  - Kubernetes manifests, deploy buttons and hosted templates are not read, and
+    neither are commands outside code blocks.
+  - An image is taken as the project's own when its name matches the
+    repository, the package or a `docker build -t` in the same document, or
+    contains `mcp`.
+  - A recipe that could start several servers of the repository is left out.
 - **Tool reach.** It is the catalogues' view of the code. A cloud SDK call the
   catalogues do not know counts only through the credentials the server
   reads.

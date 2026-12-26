@@ -384,10 +384,17 @@ func (s *scan) pyCall(f *file, fx *facts, n *sitter.Node) {
 		if t == nil && len(pos) > 0 {
 			t = pos[0]
 		}
-		if t == nil {
+		name, ok := f.lit(t)
+		if !ok && (kw["transport"] != nil || hasSplat(n)) && f.mcpReceiver(callee) {
+			// run(transport=args.transport), run(**options): stdio or HTTP, decided at run time
+			host := kw["host"]
+			l := listenSite{f.site(n, callee+"() with a transport chosen at run time"), bindUnknown}
+			if host != nil {
+				l.Bind = classifyPyHost(f.evalPy(host, 0), host)
+			}
+			fx.optional = append(fx.optional, l)
 			return
 		}
-		name, ok := f.lit(t)
 		if !ok || !pyNetworkTransports[name] {
 			return
 		}
@@ -460,6 +467,27 @@ func (s *scan) pyCall(f *file, fx *facts, n *sitter.Node) {
 		}
 		fx.auth = append(fx.auth, authSite{f.site(n, callee+"()"), f.conditional(n)})
 	}
+}
+
+// hasSplat reports a call given **options
+func hasSplat(n *sitter.Node) bool {
+	for _, a := range namedArgs(n.ChildByFieldName("arguments")) {
+		if a.Kind() == "dictionary_splat" {
+			return true
+		}
+	}
+	return false
+}
+
+// mcpReceiver reports whether callee is a method of an MCP server: the file imports an MCP
+// framework, and the object is named as a server (subprocess.run and asyncio.run are not)
+func (f *file) mcpReceiver(callee string) bool {
+	i := strings.LastIndexByte(callee, '.')
+	if i < 0 {
+		return false
+	}
+	recv := strings.ToLower(callee[:i])
+	return strings.Contains(recv, "mcp") || strings.Contains(recv, "server")
 }
 
 // pyHost records the listen host of a FastMCP run/serve call: its own host= keyword, or the

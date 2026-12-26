@@ -60,9 +60,11 @@ type authSite struct {
 type facts struct {
 	endpoints []site // the MCP protocol served over HTTP, SSE or Streamable HTTP
 	servers   []site // a generic HTTP server or app created in this file
-	listens   []listenSite
-	cors      []corsSite
-	auth      []authSite
+	// optional are MCP servers whose transport is chosen at run time, with the host they are given
+	optional []listenSite
+	listens  []listenSite
+	cors     []corsSite
+	auth     []authSite
 	// jsonrpc is set when the file dispatches MCP JSON-RPC methods itself ("tools/call")
 	jsonrpc bool
 	// pyRunsWithoutHost are Python run/serve calls that take the host from the FastMCP settings

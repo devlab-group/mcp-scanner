@@ -33,6 +33,7 @@ const (
 	RuleNetworkExposed   = "transport.network_exposed"
 	RuleBrowserReachable = "transport.browser_reachable"
 	RuleDNSRebinding     = "transport.dns_rebinding"
+	RulePublishedPort    = "transport.published_port"
 )
 
 func init() { analyzer.Register(&Analyzer{}) }
@@ -62,6 +63,7 @@ func (*Analyzer) Describe() analyzer.Description {
 		Threats: []string{
 			"an MCP endpoint that listens on every network interface (0.0.0.0, a Go \":port\", Node's listen(port)) with no authentication, so any device on the same network can call tools that run programs, change files or act with the user's credentials",
 			"an MCP endpoint that allows every web origin (CORS *), so any page the user opens can call the tools on localhost and read the results",
+			"a server that is safe when started directly, published on every interface by the project's own docker run command, compose file or image defaults",
 			"an authentication check that is only installed when an API key variable is set, leaving the default configuration open",
 		},
 		Evidence: []model.EvidenceLevel{model.EvidenceStatic},
@@ -71,6 +73,7 @@ func (*Analyzer) Describe() analyzer.Description {
 			"the listen address is read when it is a literal, a same-file constant, or an environment variable with a literal default; a value computed elsewhere leaves the endpoint unplaced and unreported",
 			"authentication is recognised by reads of the Authorization or an API-key request header and by known SDK and framework middlewares, in the server file, its directory and the local modules it imports; a check by any other means is not seen, and one check there counts for all of the server's routes",
 			"what the tools can do is the sink catalogue's view of everything their handlers statically reach inside the server's package; a capability the catalogue does not know (a cloud SDK call, desktop automation, a Docker client in Go) only counts through the credentials the server reads, and cleanup of the server's own temporary files or a public read-only service can still be weighed too high",
+			"a published port is read from Dockerfiles, compose files and the docker run commands in Markdown code blocks; Kubernetes manifests, deploy buttons and hosted templates are not read, and a recipe that could start several servers of the repository is left out",
 			"DNS rebinding is reported for an endpoint that listens only on localhost and checks neither Host nor Origin; the SDKs' own protection counts as a check where it is on by default (Python FastMCP and the standalone fastmcp package on a localhost host, the Go SDKs, the TypeScript createMcpExpressApp/createMcpHonoApp helpers) unless turned off in the code, so a server pinned to an older SDK release without that default is not reported; a check done in a helper the scanner does not recognise still yields a finding for review",
 		},
 	}
@@ -318,6 +321,9 @@ type endpointGroup struct {
 	// stateful is a Streamable HTTP endpoint with session ids; sessionExposed is set when the
 	// server names Mcp-Session-Id, as an exposed CORS header must be
 	stateful, sessionExposed bool
+	// optional is set for a server whose transport is chosen at run time (run(transport=args.x)):
+	// the code alone does not say it is served over the network, only a recipe that publishes it
+	optional bool
 }
 
 // groups assembles one group per file that serves MCP over HTTP
@@ -340,11 +346,17 @@ func (a *analysis) groups() []endpointGroup {
 			continue
 		}
 		ep, dispatch, ok := a.endpointOf(p, fx)
-		if !ok {
+		optional := !ok && len(fx.optional) > 0
+		if optional {
+			ep = fx.optional[0].site
+		} else if !ok {
 			continue
 		}
-		grp := endpointGroup{scope: a.scopeOf(p), file: p, endpoint: ep, jsonrpc: dispatch != "", dispatch: dispatch}
+		grp := endpointGroup{scope: a.scopeOf(p), file: p, endpoint: ep, jsonrpc: dispatch != "", dispatch: dispatch, optional: optional}
 		grp.listens = append(grp.listens, fx.listens...)
+		if optional {
+			grp.listens = append(grp.listens, fx.optional...)
+		}
 		if len(fx.pyRunsWithoutHost) > 0 {
 			if fx.pyHostSetting != nil {
 				grp.listens = append(grp.listens, *fx.pyHostSetting)
@@ -379,7 +391,7 @@ func (a *analysis) groups() []endpointGroup {
 		}
 		grp.stateful = fx.statefulHTTP
 		grp.endpoints = fx.endpoints
-		grp.lowLevelOnly = dispatch == ""
+		grp.lowLevelOnly = dispatch == "" && !optional
 		for _, e := range fx.endpoints {
 			if !strings.Contains(e.Detail, "SseServerTransport") && !strings.Contains(e.Detail, "StreamableHTTPSessionManager") {
 				grp.lowLevelOnly = false
@@ -390,7 +402,7 @@ func (a *analysis) groups() []endpointGroup {
 	// a compiled copy (dist/, build/) of a server whose source is also here is the same endpoint
 	sources := map[string]bool{}
 	for _, g := range out {
-		if !g.built {
+		if !g.built && !g.optional {
 			sources[g.scope] = true
 		}
 	}
@@ -605,7 +617,12 @@ func (a *analysis) rawFile(p string) string {
 func (a *analysis) findings() []model.Finding {
 	var out []model.Finding
 	seen := map[string]bool{}
-	for _, grp := range a.groups() {
+	groups := a.groups()
+	published := a.exposures(groups)
+	for i, grp := range groups {
+		if grp.optional && len(published[i]) == 0 {
+			continue
+		}
 		var extra []string
 		if grp.jsonrpc {
 			extra = uniqStrings([]string{grp.file, grp.dispatch})
@@ -622,12 +639,30 @@ func (a *analysis) findings() []model.Finding {
 		if len(unconditional) > 0 {
 			continue
 		}
-		if l, ok := worstListen(grp.listens); ok && l.Bind == bindAll && !grp.lowLevelOnly {
+		exposed := false
+		if l, ok := worstListen(grp.listens); ok && l.Bind == bindAll && !grp.lowLevelOnly && !grp.optional {
+			exposed = true
 			key := RuleNetworkExposed + "|" + l.File + fmt.Sprint(l.Line)
 			if !seen[key] {
 				seen[key] = true
-				out = append(out, a.exposedFinding(grp, l, pw, conditional))
+				f := a.exposedFinding(grp, l, pw, conditional)
+				if es := published[i]; len(es) > 0 {
+					// the code is already open: the recipe is evidence, not a second finding
+					f.Description += fmt.Sprintf(" The project's own instructions put it there: %s (%s:%d).", es[0].recipe.Detail, es[0].recipe.File, es[0].recipe.Line)
+					f.Evidence = append(f.Evidence, exposureEvidence(es)...)
+				}
+				out = append(out, f)
 			}
+		}
+		if es := published[i]; len(es) > 0 && !exposed {
+			key := RulePublishedPort + "|" + es[0].recipe.File + fmt.Sprint(es[0].recipe.Line)
+			if !seen[key] {
+				seen[key] = true
+				out = append(out, a.publishedFinding(grp, es, pw, conditional))
+			}
+		}
+		if grp.optional {
+			continue
 		}
 		if l, ok := a.rebindable(grp); ok {
 			key := RuleDNSRebinding + "|" + l.File + fmt.Sprint(l.Line)
