@@ -50,7 +50,9 @@ request is sent.
   in while no credential is configured: `if (!token) return next()`, or
   `if (token && given !== token)` as the only refusal. It counts as always on
   when the server refuses to start without the credential, on any host or on
-  other hosts than localhost, or generates one.
+  other hosts than localhost, or generates one. A login given to a FastMCP
+  server after it is built (`mcp.auth = ...`) is optional when a function or a
+  condition sets it.
 - **Deployment recipes.** A container has to listen on every interface inside,
   so the port mapping decides who can reach the server. These are read:
   - `docker run`, `podman run` and `nerdctl run` commands in the code blocks of
@@ -141,7 +143,12 @@ and the recipe is added to it as evidence. These stay silent:
 - `docker run -i` without a published port;
 - the ports of other services, such as a database in the same compose file;
 - compose files for tests and CI;
-- a recipe that requires the token, such as `${TOKEN:?set a token}`.
+- a command that signs in or sets something up and ends, such as `login` or
+  `--oauth-setup`: its port is for that step;
+- a recipe that requires the server's token, such as `${TOKEN:?set a token}`,
+  or gives it a value;
+- a recipe that turns the server's login on, such as `ENABLE_AUTH=true` or
+  `--require-auth`, when the server's code knows that switch.
 
 ## What counts for an endpoint
 

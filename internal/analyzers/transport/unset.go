@@ -482,6 +482,7 @@ func (a *analysis) authOf(p, scope string) []authSite {
 			continue
 		}
 		out[i].Conditional = true
+		out[i].names = names
 		out[i].Detail += "; while no credential is configured it lets every request in"
 	}
 	return out

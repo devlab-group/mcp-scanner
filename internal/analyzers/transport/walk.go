@@ -203,7 +203,7 @@ func (s *scan) jsCall(f *file, fx *facts, n *sitter.Node) {
 			}
 		}
 	case jsAuthCallees[last] || callee == "passport.authenticate" || callee == "jwt.verify":
-		fx.auth = append(fx.auth, authSite{f.site(n, callee+"()"), f.conditional(n)})
+		fx.auth = append(fx.auth, f.authSite(n, callee+"()"))
 	case (last == "get" || last == "header" || last == "getHeader") && len(args) >= 1:
 		if v, ok := f.lit(args[0]); ok && authHeader(v) {
 			recv := strings.ToLower(strings.TrimSuffix(callee, last))
@@ -353,6 +353,12 @@ func (s *scan) py(f *file, fx *facts, n *sitter.Node) {
 		if l := strings.ReplaceAll(f.text(n.ChildByFieldName("left")), " ", ""); strings.HasSuffix(l, ".settings.host") {
 			v := f.evalPy(n.ChildByFieldName("right"), 0)
 			fx.pyHostSetting = &listenSite{f.site(n, l+" = "+strings.TrimSpace(f.text(n.ChildByFieldName("right")))+envDetail(v)), classifyHost(v, bindLocal)}
+		} else if v := strings.TrimSpace(f.text(n.ChildByFieldName("right"))); strings.HasSuffix(l, ".auth") && mcpReceiver(l) && v != "" && v != "None" {
+			// FastMCP takes its login after it is built too. Inside a function it is one way to
+			// start the server among others.
+			s := f.authSite(n, l+" is set after the server is built")
+			s.Conditional = s.Conditional || insideAnyFunction(n, functionKinds[f.lang])
+			fx.auth = append(fx.auth, s)
 		}
 	case "pair":
 		s.headerPair(f, fx, n)
@@ -386,7 +392,7 @@ func (s *scan) pyCall(f *file, fx *facts, n *sitter.Node) {
 			t = pos[0]
 		}
 		name, ok := f.lit(t)
-		if !ok && (kw["transport"] != nil || hasSplat(n)) && f.mcpReceiver(callee) {
+		if !ok && (kw["transport"] != nil || hasSplat(n)) && mcpReceiver(callee) {
 			// run(transport=args.transport), run(**options): stdio or HTTP, decided at run time
 			host := kw["host"]
 			l := listenSite{f.site(n, callee+"() with a transport chosen at run time"), bindUnknown}
@@ -431,7 +437,7 @@ func (s *scan) pyCall(f *file, fx *facts, n *sitter.Node) {
 				continue
 			}
 			cond := f.conditional(n) || v.Kind() == "conditional_expression"
-			fx.auth = append(fx.auth, authSite{f.site(v, "FastMCP("+k+"=...)"), cond})
+			fx.auth = append(fx.auth, authSite{site: f.site(v, "FastMCP("+k+"=...)"), Conditional: cond})
 		}
 	case last == "CORSMiddleware" || (last == "Middleware" || last == "add_middleware") && len(pos) > 0 && parser.LastSegment(f.text(pos[0])) == "CORSMiddleware":
 		origins, regex := kw["allow_origins"], kw["allow_origin_regex"]
@@ -444,7 +450,7 @@ func (s *scan) pyCall(f *file, fx *facts, n *sitter.Node) {
 			hdrs := strings.ToLower(f.text(kw["allow_headers"]))
 			fx.cors = append(fx.cors, corsSite{site: f.site(n, "CORSMiddleware allows every origin"), Preflight: strings.Contains(hdrs, "*") || strings.Contains(hdrs, "content-type")})
 		}
-	case last == "get" && len(pos) >= 1 && strings.Contains(strings.ToLower(strings.TrimSuffix(callee, ".get")), "headers"):
+	case (last == "get" || last == "getlist" || last == "getall" || last == "get_all") && len(pos) >= 1 && strings.Contains(strings.ToLower(strings.TrimSuffix(callee, "."+last)), "headers"):
 		v, ok := f.lit(pos[0])
 		if !ok {
 			v, ok = pyBytes(f.text(pos[0]))
@@ -466,7 +472,7 @@ func (s *scan) pyCall(f *file, fx *facts, n *sitter.Node) {
 			// leaves the default mode without it, and the default decides.
 			break
 		}
-		fx.auth = append(fx.auth, authSite{f.site(n, callee+"()"), f.conditional(n)})
+		fx.auth = append(fx.auth, f.authSite(n, callee+"()"))
 	}
 }
 
@@ -480,9 +486,9 @@ func hasSplat(n *sitter.Node) bool {
 	return false
 }
 
-// mcpReceiver reports whether callee is a method of an MCP server: the file imports an MCP
-// framework, and the object is named as a server (subprocess.run and asyncio.run are not)
-func (f *file) mcpReceiver(callee string) bool {
+// mcpReceiver reports whether the object of a call or an attribute is an MCP server by its name
+// (mcp.run, self.server.run; not subprocess.run or asyncio.run)
+func mcpReceiver(callee string) bool {
 	i := strings.LastIndexByte(callee, '.')
 	if i < 0 {
 		return false
@@ -575,7 +581,7 @@ func (s *scan) goCall(f *file, fx *facts, n *sitter.Node) {
 	case (last == "WithDisableLocalhostProtection" || last == "WithSSEDisableLocalhostProtection") && len(args) == 1 && strings.TrimSpace(f.text(args[0])) == "true":
 		fx.rebindOff = append(fx.rebindOff, f.site(n, callee+"(true)"))
 	case strings.Contains(last, "RequireBearerToken") || last == "BearerAuth" || last == "JWTAuth" || last == "BasicAuth" && strings.Contains(callee, "."):
-		fx.auth = append(fx.auth, authSite{f.site(n, callee+"()"), f.conditional(n)})
+		fx.auth = append(fx.auth, f.authSite(n, callee+"()"))
 	}
 }
 
@@ -711,13 +717,13 @@ func (f *file) headerAuth(fx *facts, n *sitter.Node, header string) {
 	if !f.rejectsNear(n) || f.fallsBackToEnv(n) {
 		return
 	}
-	s := f.site(n, "reads the "+header+" request header and refuses the request without it")
-	fx.auth = append(fx.auth, authSite{s, f.conditional(n)})
+	s := f.authSite(n, "reads the "+header+" request header and refuses the request without it")
+	fx.auth = append(fx.auth, s)
 	if names := f.letsInUnset(n); names != nil {
 		if fx.unset == nil {
 			fx.unset = map[site][]string{}
 		}
-		fx.unset[s] = names
+		fx.unset[s.site] = names
 	}
 }
 

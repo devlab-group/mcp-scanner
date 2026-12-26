@@ -41,6 +41,14 @@ func TestTransportChosenAtRunTimeIsSilentWithoutARecipe(t *testing.T) {
 	none(t, run(t, pyTree(nil)))
 }
 
+func TestOptionsPassedOnAtRunTime(t *testing.T) {
+	files := readme("docker run -e APP_HOST=0.0.0.0 -p 8000:8000 acme/docs-mcp")
+	files["server.py"] = strings.Replace(pyServer, `mcp.run(transport=transport, host=os.getenv("APP_HOST", "127.0.0.1"), port=8000)`, "mcp.run(**options())", 1)
+	only(t, run(t, files), RulePublishedPort)
+	delete(files, "README.md")
+	none(t, run(t, files))
+}
+
 func TestDockerRunInReadmePublishesTheServer(t *testing.T) {
 	f := only(t, run(t, readme("docker run -d \\\n  -e APP_TRANSPORT=http \\\n  -e APP_HOST=0.0.0.0 \\\n  -p 8000:8000 \\\n  acme/docs-mcp:latest")), RulePublishedPort)
 	if f.Severity != model.SeverityHigh || f.Triage != model.TriagePotential || f.File != "README.md" || f.Line != 4 {
@@ -60,6 +68,8 @@ func TestDockerRunThatStaysPrivateIsSilent(t *testing.T) {
 		"code's own loopback": "docker run -p 8000:8000 acme/docs-mcp",
 		"another image":       "docker run -e POSTGRES_PASSWORD=x -p 5432:5432 postgres:16",
 		"mcp inspector":       "docker run -p 6274:6274 ghcr.io/tools/mcp-inspector",
+		"sign-in once":        "docker run -i --rm -e APP_HOST=0.0.0.0 -p 8080:8080 acme/docs-mcp --oauth-setup -v",
+		"setup command":       "docker run -it --rm -e APP_HOST=0.0.0.0 -p 8080:8080 acme/docs-mcp login",
 	} {
 		t.Run(name, func(t *testing.T) { none(t, run(t, readme(cmd))) })
 	}
@@ -185,13 +195,14 @@ func TestOptionalTokenDependsOnTheRecipe(t *testing.T) {
 		code, token string
 		want        int
 	}{
-		"not set":   {tsGuard, "", 1},
-		"empty":     {tsGuard, "      - DOCS_TOKEN=${DOCS_TOKEN:-}\n", 1},
-		"required":  {tsGuard, "      - DOCS_TOKEN=${DOCS_TOKEN:?set a token}\n", 0},
-		"fixed":     {tsGuard, "      - DOCS_TOKEN=change-me\n", 0},
-		"switch":    {tsGuard + "const dir = process.env.OAUTH_DB_PATH, on = process.env.OAUTH_ENABLED;\n", "      - OAUTH_ENABLED=false\n      - OAUTH_DB_PATH=data/oauth.db\n", 1},
-		"turned on": {tsGuard + "const on = process.env.REQUIRE_AUTH;\n", "      - REQUIRE_AUTH=true\n", 0},
-		"always":    {strings.TrimSuffix(strings.TrimPrefix(tsGuard, "if (process.env.DOCS_TOKEN) {\n"), "}\n"), "", 0},
+		"not set":                 {tsGuard, "", 1},
+		"empty":                   {tsGuard, "      - DOCS_TOKEN=${DOCS_TOKEN:-}\n", 1},
+		"required":                {tsGuard, "      - DOCS_TOKEN=${DOCS_TOKEN:?set a token}\n", 0},
+		"fixed":                   {tsGuard, "      - DOCS_TOKEN=change-me\n", 0},
+		"switch":                  {tsGuard + "const dir = process.env.OAUTH_DB_PATH, on = process.env.OAUTH_ENABLED;\n", "      - OAUTH_ENABLED=false\n      - OAUTH_DB_PATH=data/oauth.db\n", 1},
+		"another service's token": {tsGuard + "const up = process.env.GITHUB_TOKEN;\n", "      - GITHUB_TOKEN=change-me\n", 1},
+		"turned on":               {tsGuard + "const on = process.env.REQUIRE_AUTH;\n", "      - REQUIRE_AUTH=true\n", 0},
+		"always":                  {strings.TrimSuffix(strings.TrimPrefix(tsGuard, "if (process.env.DOCS_TOKEN) {\n"), "}\n"), "", 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if got := published(c.code, c.token); got != c.want {
@@ -301,14 +312,50 @@ func TestPortsOfAnotherServiceAreNotTheServers(t *testing.T) {
 		"web server image":     {"docker-compose.yml": service(".", "      dockerfile: Dockerfile.web\n"), "Dockerfile.web": "FROM node:22 AS build\nFROM nginx:alpine\nEXPOSE 80\n"},
 		"another program": {"docker-compose.yml": service(".", "") + "    command: uvicorn admin.main:app --host 0.0.0.0\n",
 			"admin/main.py": "from fastapi import FastAPI\napp = FastAPI()\n"},
+		"inline program": {"docker-compose.yml": service(".", "      dockerfile: Dockerfile.soap\n"), "mocks/soap.py": "def create_app():\n    return None\n",
+			"Dockerfile.soap": "FROM python:3.12\nCOPY mocks ./mocks\nCMD [\"python3\", \"-c\", \"from mocks.soap import create_app; create_app().run(host='0.0.0.0', port=3000)\"]\n"},
 		"front end image": {"web/Dockerfile": "FROM node:22\nENV APP_TRANSPORT=http APP_HOST=0.0.0.0\nEXPOSE 3000\n", "web/package.json": "{}"},
 	} {
 		t.Run(name, func(t *testing.T) { none(t, run(t, pyTree(files))) })
 	}
 	// the same service with a command that starts the server, directly or through a wrapper
-	for _, cmd := range []string{"python /app/server.py", "uvicorn wrapper:app", "python -m wrapper"} {
+	for _, cmd := range []string{"python /app/server.py", "uvicorn wrapper:app", "python -m wrapper", `python -c "import wrapper; wrapper.app.run()"`} {
 		only(t, run(t, pyTree(map[string]string{"docker-compose.yml": service(".", "") + "    command: " + cmd + "\n", "wrapper.py": "from server import mcp\napp = mcp\n"})), RulePublishedPort)
 	}
+}
+
+// A server can take its login from a setting this recipe turns on, or be given one after it is built
+func TestLoginTheRecipeTurnsOn(t *testing.T) {
+	enable := strings.Replace(pyServer, "mcp = FastMCP(\"t\")", "mcp = FastMCP(\"t\")\n# --enable-auth, or DOCS_ENABLE_AUTH: %s", 1)
+	for name, c := range map[string]struct {
+		server, cmd string
+		want        int
+	}{
+		"switch on":        {enable, "docker run -e APP_HOST=0.0.0.0 -e DOCS_ENABLE_AUTH=true -p 8000:8000 acme/docs-mcp", 0},
+		"switch off":       {enable, "docker run -e APP_HOST=0.0.0.0 -e DOCS_ENABLE_AUTH=false -p 8000:8000 acme/docs-mcp", 1},
+		"flag":             {enable, "docker run -e APP_HOST=0.0.0.0 -p 8000:8000 acme/docs-mcp --enable-auth", 0},
+		"switch not read":  {pyServer, "docker run -e APP_HOST=0.0.0.0 -e DOCS_ENABLE_AUTH=true -p 8000:8000 acme/docs-mcp", 1},
+		"another's switch": {pyServer + "\nON = os.getenv(\"ENABLE_GOOGLE_AUTH\")\n", "docker run -e APP_HOST=0.0.0.0 -e ENABLE_GOOGLE_AUTH=true -p 8000:8000 acme/docs-mcp", 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			files := readme(c.cmd)
+			files["server.py"] = c.server
+			if got := len(run(t, files).Findings); got != c.want {
+				t.Errorf("got %d findings, want %d", got, c.want)
+			}
+		})
+	}
+	late := strings.Replace(pyServer, "    mcp.run(", "    token = os.getenv(\"MCP_AUTH_TOKEN\")\n    if token:\n        mcp.auth = StaticToken(token)\n    mcp.run(", 1)
+	files := readme("docker run -e APP_HOST=0.0.0.0 -p 8000:8000 acme/docs-mcp")
+	files["server.py"] = late
+	if f := only(t, run(t, files), RulePublishedPort); f.Triage != model.TriageNeedsReview || f.Severity != model.SeverityMedium {
+		t.Errorf("a login set after the server is built: got %s %s", f.Severity, f.Triage)
+	}
+	files = readme("docker run -e APP_HOST=0.0.0.0 -e MCP_AUTH_TOKEN=change-me -p 8000:8000 acme/docs-mcp")
+	files["server.py"] = late
+	none(t, run(t, files))
+	files["server.py"] = strings.Replace(late, "mcp.auth = StaticToken(token)", "mcp.auth = None", 1)
+	only(t, run(t, files), RulePublishedPort)
 }
 
 func TestTokenWithNoKnownCheckGoesToReview(t *testing.T) {

@@ -3,8 +3,10 @@ package transport
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -36,6 +38,9 @@ func (a *analysis) exposures(groups []endpointGroup) map[int][]exposure {
 	documented := map[string]bool{} // directories whose own command or service was read
 	for i := range recipes {
 		r := &recipes[i]
+		if r.once() {
+			continue
+		}
 		base, cands := a.startedBy(r, groups)
 		if len(cands) == 0 {
 			continue
@@ -74,6 +79,12 @@ func (a *analysis) exposures(groups []endpointGroup) map[int][]exposure {
 		})
 	}
 	return out
+}
+
+// once reports a command that signs in or sets something up and ends. Its port is for that step,
+// such as the callback of an OAuth sign-in.
+func (r *recipe) once() bool {
+	return len(r.args) > 0 && onceCommand.MatchString(r.args[0]) || slices.ContainsFunc(r.args, onceFlag.MatchString)
 }
 
 // startedBy returns the endpoints of the package a recipe starts. An image holds what its build
@@ -243,6 +254,9 @@ func (a *analysis) pick(r *recipe, df *dockerfile, base string, cands []int, gro
 	return first
 }
 
+// inlineImport is a module the code of python -c "..." imports
+var inlineImport = regexp.MustCompile(`(?:^|[;\n])\s*(?:from|import)\s+([A-Za-z_][\w.]*)`)
+
 // entryFiles are the source files a command names, as a path (python src/server.py, node
 // dist/index.js) or as a Python module (python -m pkg.server, uvicorn pkg.app:app). Only paths
 // under base are looked up, with the image's own working directory left off.
@@ -254,6 +268,14 @@ func (a *analysis) entryFiles(cmd []string, base string) []string {
 			return true
 		}
 		return false
+	}
+	module := func(name string) {
+		file := strings.ReplaceAll(name, ".", "/")
+		for _, dir := range []string{base, path.Join(base, "src")} {
+			if has(path.Join(dir, file)+".py") || has(path.Join(dir, file, "__main__.py")) || has(path.Join(dir, file, "__init__.py")) {
+				break
+			}
+		}
 	}
 	for i, w := range cmd {
 		if ext := path.Ext(w); codeExt[ext] {
@@ -273,16 +295,18 @@ func (a *analysis) entryFiles(cmd []string, base string) []string {
 			}
 			continue
 		}
-		module, _, colon := strings.Cut(w, ":")
-		if !colon && (i == 0 || cmd[i-1] != "-m") || strings.ContainsAny(module, "/-$ ") || module == "" {
+		if i > 0 && cmd[i-1] == "-c" && strings.HasPrefix(path.Base(cmd[0]), "python") {
+			// the program is given inline: what it imports is what it starts
+			for _, m := range inlineImport.FindAllStringSubmatch(w, -1) {
+				module(m[1])
+			}
 			continue
 		}
-		file := strings.ReplaceAll(module, ".", "/")
-		for _, dir := range []string{base, path.Join(base, "src")} {
-			if has(path.Join(dir, file)+".py") || has(path.Join(dir, file, "__main__.py")) || has(path.Join(dir, file, "__init__.py")) {
-				break
-			}
+		name, _, colon := strings.Cut(w, ":")
+		if !colon && (i == 0 || cmd[i-1] != "-m") || strings.ContainsAny(name, "/-$ ") || name == "" {
+			continue
 		}
+		module(name)
 	}
 	return out
 }
@@ -300,7 +324,7 @@ func guarded(g endpointGroup) bool {
 // exposes decides whether a recipe puts the endpoint on the network without a login
 func (a *analysis) exposes(r *recipe, df *dockerfile, g *endpointGroup) (exposure, bool) {
 	e := exposure{recipe: r}
-	if guarded(*g) || a.recipeSetsToken(r, g) {
+	if guarded(*g) || a.recipeSetsToken(r, g) || a.recipeTurnsLoginOn(r, df, g.scope) {
 		return e, false
 	}
 	switch r.kind {
@@ -434,11 +458,53 @@ func (a *analysis) recipeSetsToken(r *recipe, g *endpointGroup) bool {
 	}
 	src := text.String()
 	for k := range r.env {
-		on := tokenVarName.MatchString(k) && r.gives(k) && !switchedOff.MatchString(r.env[k])
-		if switchName.MatchString(k) {
-			on = authSwitch.MatchString(k) && switchedOn.MatchString(r.env[k])
+		if !tokenVarName.MatchString(k) || !r.gives(k) || switchedOff.MatchString(r.env[k]) || !strings.Contains(src, k) {
+			continue
 		}
-		if on && strings.Contains(src, k) {
+		for _, s := range g.auth {
+			// a check known to need MCP_AUTH_TOKEN is not turned on by GITHUB_TOKEN
+			if len(s.names) == 0 && inbound.MatchString(k) || sameCredential(s.names, []string{k}, true) || sameCredential(s.names, []string{k}, false) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// recipeTurnsLoginOn reports whether the recipe or its image sets the switch of the server's own
+// login (ENABLE_AUTH=true, --require-auth), and the server's package knows that switch
+func (a *analysis) recipeTurnsLoginOn(r *recipe, df *dockerfile, scope string) bool {
+	var on []string
+	env := map[string]string{}
+	if df != nil {
+		maps.Copy(env, df.env)
+	}
+	maps.Copy(env, r.env)
+	for k, v := range env {
+		if m := loginSwitch.FindString(k); m != "" && switchedOn.MatchString(v) {
+			// a settings library can read DOCS_ENABLE_AUTH as enable-auth or enable_auth
+			m = strings.ToLower(strings.TrimLeft(m, "_-"))
+			on = append(on, k, m, strings.ReplaceAll(m, "_", "-"))
+		}
+	}
+	cmd := command(r, df)
+	for i, w := range cmd {
+		flag, v, joined := strings.Cut(w, "=")
+		if !joined && i+1 < len(cmd) && !strings.HasPrefix(cmd[i+1], "-") {
+			v = cmd[i+1]
+		}
+		if name := strings.TrimLeft(flag, "-"); name != flag && loginSwitch.MatchString(name) && !switchedOff.MatchString(v) {
+			on = append(on, name, strings.ReplaceAll(name, "-", "_"))
+		}
+	}
+	if len(on) == 0 {
+		return false
+	}
+	for f := range a.g.Files {
+		if !inScope(f, scope) || testPath.MatchString(f) {
+			continue
+		}
+		if src := a.source(f); slices.ContainsFunc(on, func(name string) bool { return strings.Contains(src, name) }) {
 			return true
 		}
 	}

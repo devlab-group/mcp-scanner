@@ -54,6 +54,8 @@ type authSite struct {
 	// Conditional is set when the check is only installed under a runtime condition, such as an
 	// API key variable being set
 	Conditional bool
+	// names are the credentials that condition is about, when they were read
+	names []string
 }
 
 // facts are what one file says about how the server is served
@@ -475,7 +477,24 @@ var conditionKinds = map[string]bool{"if_statement": true, "ternary_expression":
 // around the function holding n, or around n itself when it is not inside a function. A
 // condition about something else - the transport mode, an entry-point guard - is not optional
 // authentication: when it holds, the check is there.
-func (f *file) conditional(n *sitter.Node) bool {
+func (f *file) conditional(n *sitter.Node) bool { return f.credentialCondition(n) != "" }
+
+// authSite is a check at n with the condition it depends on, if any
+func (f *file) authSite(n *sitter.Node, detail string) authSite {
+	s := authSite{site: f.site(n, detail)}
+	if cond := f.credentialCondition(n); cond != "" {
+		s.Conditional = true
+		for _, w := range wordChars.FindAllString(cond, -1) {
+			if behavioral.CredentialLikeName(w) {
+				s.names = append(s.names, f.credentialNames([]string{w})...)
+			}
+		}
+	}
+	return s
+}
+
+// credentialCondition is the text of the condition conditional looks for, "" without one
+func (f *file) credentialCondition(n *sitter.Node) string {
 	funcs := functionKinds[f.lang]
 	inFunc := false
 	for p := n.Parent(); p != nil; p = p.Parent() {
@@ -492,10 +511,10 @@ func (f *file) conditional(n *sitter.Node) bool {
 			cond = f.text(p)
 		}
 		if behavioral.CredentialLikeName(cond) {
-			return true
+			return cond
 		}
 	}
-	return false
+	return ""
 }
 
 func insideAnyFunction(n *sitter.Node, funcs map[string]bool) bool {

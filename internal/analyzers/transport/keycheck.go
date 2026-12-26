@@ -171,7 +171,7 @@ func (s *scan) jsKeyCheck(f *file, fx *facts, n *sitter.Node) {
 			return
 		}
 	}
-	fx.auth = append(fx.auth, authSite{f.site(n, "refuses the request when the caller's "+header+" key ("+x+") is missing"), f.conditional(n)})
+	fx.auth = append(fx.auth, f.authSite(n, "refuses the request when the caller's "+header+" key ("+x+") is missing"))
 }
 
 // helperReadsAuthHeader reports whether a function of this file named name reads a credential

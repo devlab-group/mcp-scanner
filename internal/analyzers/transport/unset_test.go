@@ -342,6 +342,14 @@ func TestTokenCheckThatIsOffWithoutATokenPython(t *testing.T) {
             return JSONResponse({"error": "Unauthorized"}, status_code=401)
         return await call_next(request)
 `)},
+		{name: "every value of the header", code: `class Guard:
+    async def __call__(self, scope, receive, send):
+        values = Headers(scope=scope).getlist("authorization")
+        if not values or not values[0].lower().startswith("bearer "):
+            await JSONResponse({"error": "unauthorized"}, status_code=401)(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+`},
 		{name: "a dependency that refuses", code: `def check(request):
     token = request.headers.get("authorization")
     if not token:
