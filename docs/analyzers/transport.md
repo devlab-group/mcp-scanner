@@ -46,7 +46,11 @@ request is sent.
     similar.
 
   A check installed only under a condition on a credential is marked optional,
-  for example `if (API_KEY) app.use(...)`.
+  for example `if (API_KEY) app.use(...)`. So is a check that lets every request
+  in while no credential is configured: `if (!token) return next()`, or
+  `if (token && given !== token)` as the only refusal. It counts as always on
+  when the server refuses to start without the credential, on any host or on
+  other hosts than localhost, or generates one.
 - **Deployment recipes.** A container has to listen on every interface inside,
   so the port mapping decides who can reach the server. These are read:
   - `docker run`, `podman run` and `nerdctl run` commands in the code blocks of
@@ -76,8 +80,8 @@ classifies each call with the taint analyzer's sink catalogue
 
 Other conditions change the result:
 
-- **Optional authentication.** A check installed only under a condition on a
-  credential lowers a finding to MEDIUM and needs_review.
+- **Optional authentication.** A check that only works once a credential is
+  configured gives at most MEDIUM and needs_review.
 - **Example code.** An endpoint under `examples/` or `demo/` goes to
   needs_review unless the package manifest starts that file.
 - **Tests and build copies.** Test files are not read as endpoints. A
@@ -162,7 +166,10 @@ and the recipe is added to it as evidence. These stay silent:
   - It is recognised only in the forms above.
   - A check counts when it is in the server file, its directory or a local
     module the server imports (two levels). One such check counts for all of
-    the server's routes.
+    the server's routes, except the login of a dashboard, admin page or
+    webhook beside a check that is optional.
+  - A switch such as `requireAuth` counts as off only when its default is read
+    as off in the same file.
   - A named middleware that is registered under a condition is not seen as
     optional.
 - **Recipes.**

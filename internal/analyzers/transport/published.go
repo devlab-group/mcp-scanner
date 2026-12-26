@@ -434,7 +434,11 @@ func (a *analysis) recipeSetsToken(r *recipe, g *endpointGroup) bool {
 	}
 	src := text.String()
 	for k := range r.env {
-		if tokenVarName.MatchString(k) && r.gives(k) && strings.Contains(src, k) {
+		on := tokenVarName.MatchString(k) && r.gives(k) && !switchedOff.MatchString(r.env[k])
+		if switchName.MatchString(k) {
+			on = authSwitch.MatchString(k) && switchedOn.MatchString(r.env[k])
+		}
+		if on && strings.Contains(src, k) {
 			return true
 		}
 	}
@@ -477,7 +481,7 @@ func (a *analysis) publishedFinding(g endpointGroup, es []exposure, pw power, co
 	switch {
 	case triage == model.TriageContext:
 	case len(conditional) > 0:
-		reason = fmt.Sprintf("an authentication check exists but is only installed under a condition (%s, %s:%d), and this recipe does not set it; the text around the recipe may ask the user to", conditional[0].Detail, conditional[0].File, conditional[0].Line)
+		reason = fmt.Sprintf("an authentication check exists but only works under a condition (%s, %s:%d), and this recipe does not set it; the text around the recipe may ask the user to", conditional[0].Detail, conditional[0].File, conditional[0].Line)
 	case a.ownToken(r, g.scope) != "":
 		triage = model.TriageNeedsReview
 		reason = fmt.Sprintf("the recipe sets %s, which may be a token the server asks its callers for; no check that uses it was recognised", a.ownToken(r, g.scope))

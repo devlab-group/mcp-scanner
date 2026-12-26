@@ -46,13 +46,14 @@ var pyAuthNames = map[string]bool{
 var pyNetworkTransports = map[string]bool{"sse": true, "streamable-http": true, "streamable_http": true, "http": true}
 
 func (s *scan) visit(f *file, fx *facts) {
+	f.generatedCredentials(fx)
 	switch f.lang {
 	case language.JavaScript, language.TypeScript:
-		walkNodes(f.root, func(n *sitter.Node) { s.js(f, fx, n) })
+		walkNodes(f.root, func(n *sitter.Node) { s.js(f, fx, n); f.closedWhenUnset(fx, n) })
 	case language.Python:
-		walkNodes(f.root, func(n *sitter.Node) { s.py(f, fx, n) })
+		walkNodes(f.root, func(n *sitter.Node) { s.py(f, fx, n); f.closedWhenUnset(fx, n) })
 	case language.Go:
-		walkNodes(f.root, func(n *sitter.Node) { s.goNode(f, fx, n) })
+		walkNodes(f.root, func(n *sitter.Node) { s.goNode(f, fx, n); f.closedWhenUnset(fx, n) })
 	}
 }
 
@@ -710,7 +711,14 @@ func (f *file) headerAuth(fx *facts, n *sitter.Node, header string) {
 	if !f.rejectsNear(n) || f.fallsBackToEnv(n) {
 		return
 	}
-	fx.auth = append(fx.auth, authSite{f.site(n, "reads the "+header+" request header and refuses the request without it"), f.conditional(n)})
+	s := f.site(n, "reads the "+header+" request header and refuses the request without it")
+	fx.auth = append(fx.auth, authSite{s, f.conditional(n)})
+	if names := f.letsInUnset(n); names != nil {
+		if fx.unset == nil {
+			fx.unset = map[site][]string{}
+		}
+		fx.unset[s] = names
+	}
 }
 
 // rejectsNear reports whether the code around n refuses a request (rejection): the function that

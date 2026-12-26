@@ -65,6 +65,10 @@ type facts struct {
 	listens  []listenSite
 	cors     []corsSite
 	auth     []authSite
+	// unset are the credentials without which a check of auth lets every request in, by its site;
+	// closed are the credentials the server does not run without
+	unset  map[site][]string
+	closed []closedCredential
 	// jsonrpc is set when the file dispatches MCP JSON-RPC methods itself ("tools/call")
 	jsonrpc bool
 	// pyRunsWithoutHost are Python run/serve calls that take the host from the FastMCP settings

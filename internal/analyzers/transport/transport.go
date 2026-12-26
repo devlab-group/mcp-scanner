@@ -86,6 +86,8 @@ type analysis struct {
 	sources map[string]string
 	facts   map[string]*facts
 	byFile  map[string][]*graph.Symbol
+	// closed caches what closedIn read from files outside facts
+	closed map[string][]closedCredential
 }
 
 func (a *analysis) source(path string) string {
@@ -381,7 +383,7 @@ func (a *analysis) groups() []endpointGroup {
 		// and the local modules it imports (two levels), not another server of the same repository
 		for _, q := range a.guardFiles(p, dispatch) {
 			if fq, ok := a.facts[q]; ok && !testPath.MatchString(q) {
-				grp.auth = append(grp.auth, fq.auth...)
+				grp.auth = append(grp.auth, a.authOf(q, grp.scope)...)
 				grp.originChecks = append(grp.originChecks, fq.originChecks...)
 				grp.hostChecks = append(grp.hostChecks, fq.hostChecks...)
 				grp.rebindGuards = append(grp.rebindGuards, fq.rebindGuards...)
@@ -389,6 +391,7 @@ func (a *analysis) groups() []endpointGroup {
 				grp.sessionExposed = grp.sessionExposed || fq.sessionHeaderNamed
 			}
 		}
+		grp.auth = guardsOf(p, grp.auth)
 		grp.stateful = fx.statefulHTTP
 		grp.endpoints = fx.endpoints
 		grp.lowLevelOnly = dispatch == "" && !optional
@@ -742,6 +745,8 @@ func (a *analysis) rebindingFinding(grp endpointGroup, l listenSite, pw power, c
 	if weighed == model.TriageContext {
 		// the tools reach nothing beyond what a caller could do without the server
 		triage, reason = weighed, weighedReason
+	} else if len(conditional) > 0 {
+		reason = weighedReason + "; " + reason
 	}
 	what := toolSummary(pw)
 	desc := fmt.Sprintf("The MCP endpoint (%s, %s:%d) listens only on localhost (%s, %s:%d), and nothing in the server's package checks the Host or Origin header or turns on the SDK's DNS rebinding protection. A web page whose domain is rebound to 127.0.0.1 is same-origin to the browser, so while the server runs any site the user opens can send it requests and call the tools. %s",
@@ -812,7 +817,7 @@ func weigh(pw power, conditional []authSite, file string, launched bool) (model.
 	}
 	if len(conditional) > 0 && pw.level > reachNone {
 		sev, triage = model.SeverityMedium, model.TriageNeedsReview
-		reason = fmt.Sprintf("an authentication check exists but is only installed under a condition (%s, %s:%d); whether users run the server without it depends on its documentation and deployment", conditional[0].Detail, conditional[0].File, conditional[0].Line)
+		reason = fmt.Sprintf("an authentication check exists but only works under a condition (%s, %s:%d); whether users run the server without it depends on its documentation and deployment", conditional[0].Detail, conditional[0].File, conditional[0].Line)
 	}
 	if examplePath.MatchString(file) && !launched && triage == model.TriagePotential {
 		triage = model.TriageNeedsReview
@@ -821,11 +826,19 @@ func weigh(pw power, conditional []authSite, file string, launched bool) (model.
 	return sev, conf, triage, reason
 }
 
+// authSentence says what authentication the endpoint has when nobody configures any
+func authSentence(conditional []authSite) string {
+	if len(conditional) > 0 {
+		return "The authentication check is off until it is configured"
+	}
+	return "No authentication check was found in the server's package"
+}
+
 func (a *analysis) exposedFinding(grp endpointGroup, l listenSite, pw power, conditional []authSite) model.Finding {
 	sev, conf, triage, reason := weigh(pw, conditional, l.File, a.launched(grp.scope, grp.file))
 	what := toolSummary(pw)
-	desc := fmt.Sprintf("The MCP endpoint (%s, %s:%d) listens on every network interface: %s (%s:%d). No authentication check was found in the server's package, so any device that can reach this port - on the same Wi-Fi, office or container network - can call the tools. %s",
-		grp.endpoint.Detail, grp.endpoint.File, grp.endpoint.Line, l.Detail, l.File, l.Line, what)
+	desc := fmt.Sprintf("The MCP endpoint (%s, %s:%d) listens on every network interface: %s (%s:%d). %s, so any device that can reach this port - on the same Wi-Fi, office or container network - can call the tools. %s",
+		grp.endpoint.Detail, grp.endpoint.File, grp.endpoint.Line, l.Detail, l.File, l.Line, authSentence(conditional), what)
 	ev := []model.Evidence{
 		{Level: model.EvidenceStatic, Kind: "network_endpoint", Description: grp.endpoint.Detail, File: grp.endpoint.File, Line: grp.endpoint.Line},
 		{Level: model.EvidenceStatic, Kind: "listen_address", Description: l.Detail, File: l.File, Line: l.Line},
@@ -863,8 +876,8 @@ func (a *analysis) browserFinding(grp endpointGroup, c corsSite, pw power, condi
 		reason = "every origin is allowed, but preflight requests are not answered here, so whether a page can send the JSON request the transport requires depends on code the scanner did not place"
 	}
 	what := toolSummary(pw)
-	desc := fmt.Sprintf("The MCP endpoint (%s, %s:%d) allows web pages of every origin: %s (%s:%d). No authentication check was found in the server's package, so any page the user opens while the server runs can send requests to it - on localhost too - and read the results. %s",
-		grp.endpoint.Detail, grp.endpoint.File, grp.endpoint.Line, c.Detail, c.File, c.Line, what)
+	desc := fmt.Sprintf("The MCP endpoint (%s, %s:%d) allows web pages of every origin: %s (%s:%d). %s, so any page the user opens while the server runs can send requests to it - on localhost too - and read the results. %s",
+		grp.endpoint.Detail, grp.endpoint.File, grp.endpoint.Line, c.Detail, c.File, c.Line, authSentence(conditional), what)
 	ev := []model.Evidence{
 		{Level: model.EvidenceStatic, Kind: "network_endpoint", Description: grp.endpoint.Detail, File: grp.endpoint.File, Line: grp.endpoint.Line},
 		{Level: model.EvidenceStatic, Kind: "cors_policy", Description: c.Detail, File: c.File, Line: c.Line},

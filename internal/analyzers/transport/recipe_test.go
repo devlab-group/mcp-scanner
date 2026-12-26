@@ -185,11 +185,13 @@ func TestOptionalTokenDependsOnTheRecipe(t *testing.T) {
 		code, token string
 		want        int
 	}{
-		"not set":  {tsGuard, "", 1},
-		"empty":    {tsGuard, "      - DOCS_TOKEN=${DOCS_TOKEN:-}\n", 1},
-		"required": {tsGuard, "      - DOCS_TOKEN=${DOCS_TOKEN:?set a token}\n", 0},
-		"fixed":    {tsGuard, "      - DOCS_TOKEN=change-me\n", 0},
-		"always":   {strings.TrimSuffix(strings.TrimPrefix(tsGuard, "if (process.env.DOCS_TOKEN) {\n"), "}\n"), "", 0},
+		"not set":   {tsGuard, "", 1},
+		"empty":     {tsGuard, "      - DOCS_TOKEN=${DOCS_TOKEN:-}\n", 1},
+		"required":  {tsGuard, "      - DOCS_TOKEN=${DOCS_TOKEN:?set a token}\n", 0},
+		"fixed":     {tsGuard, "      - DOCS_TOKEN=change-me\n", 0},
+		"switch":    {tsGuard + "const dir = process.env.OAUTH_DB_PATH, on = process.env.OAUTH_ENABLED;\n", "      - OAUTH_ENABLED=false\n      - OAUTH_DB_PATH=data/oauth.db\n", 1},
+		"turned on": {tsGuard + "const on = process.env.REQUIRE_AUTH;\n", "      - REQUIRE_AUTH=true\n", 0},
+		"always":    {strings.TrimSuffix(strings.TrimPrefix(tsGuard, "if (process.env.DOCS_TOKEN) {\n"), "}\n"), "", 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if got := published(c.code, c.token); got != c.want {

@@ -79,7 +79,10 @@ var (
 	hostVarName  = regexp.MustCompile(`(?i)(^|_)(HOST|HOSTNAME|BIND|LISTEN|ADDR|ADDRESS|INTERFACE)(_?(HOST|ADDR|ADDRESS|IP))?$`)
 	hostFlagName = regexp.MustCompile(`(?i)^--?(?:(?:http|mcp|server|sse)-)?(host|hostname|bind|bind-host|bind-address|listen|listen-address|addr|address|H|b)$`)
 	networkMode  = regexp.MustCompile(`(?i)^(http|sse|https|streamable[-_]?http|http[-_]?streamable|http[-_]?stream|streamable|web)$`)
-	tokenVarName = regexp.MustCompile(`(?i)(TOKEN|SECRET|PASSWORD|PASSWD|AUTH|API_?KEY|ACCESS_?KEY)`)
+	tokenVarName = regexp.MustCompile(`(?i)(TOKEN|SECRET|PASSWORD|PASSWD|AUTH|API_?KEY|ACCESS_?KEY)S?(_FILE)?$`)
+	authSwitch   = regexp.MustCompile(`(?i)AUTH|TOKEN|API_?KEY`)
+	switchedOn   = regexp.MustCompile(`(?i)^(true|1|yes|on|enabled)$`)
+	switchedOff  = regexp.MustCompile(`(?i)^(false|0|no|off|none|disabled)$`)
 	// ownTokenName is a variable that by its name holds the server's own token, not a service's
 	ownTokenName = regexp.MustCompile(`(?i)(^|_)(MCP|HTTP|SERVER|BEARER)_(\w+_)?(TOKEN|SECRET|KEY|PASSWORD)$|^AUTH_(TOKEN|KEY|SECRET)$|^API_TOKEN$`)
 	// otherPrograms are what a container beside the server runs: a web server, a queue, a front end
