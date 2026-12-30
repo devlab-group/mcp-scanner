@@ -254,6 +254,20 @@ to make them.
 
 ### GitHub Actions
 
+[mcp-scanner-action](https://github.com/devlab-group/mcp-scanner-action)
+downloads the released scanner, checks its checksum and shows the findings on
+GitHub:
+
+```yaml
+      - uses: actions/checkout@v7
+      - uses: devlab-group/mcp-scanner-action@v1
+        with:
+          fail-on: high
+```
+
+To choose every flag yourself, or to use the model-assisted review, run the
+command:
+
 ```yaml
 name: mcp-scan
 on: [pull_request]
