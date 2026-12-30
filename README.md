@@ -28,6 +28,9 @@ mcp-scanner source ./my-mcp-server
 mcp-scanner package npm:@example/mcp-server@1.0.0
 ```
 
+To check every pull request of your MCP server, add the
+[GitHub Action](#github-actions).
+
 This repository is the open-source Community edition. DevLab's audits run on a
 private Audit edition that gets new detection first. See [Editions](#editions).
 
@@ -188,6 +191,37 @@ on a high or critical finding. Pass `--fail-on none` to report without
 gating.
 
 Treat exit code 3 as a pipeline failure. It means the scan did not finish.
+
+### GitHub Actions
+
+[mcp-scanner-action](https://github.com/devlab-group/mcp-scanner-action) runs
+the released scanner on your repository:
+
+```yaml
+name: MCP Scanner
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+  security-events: write # the Security tab
+  actions: read # needed for that in a private repository
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: devlab-group/mcp-scanner-action@v1
+```
+
+It reads the code and does not run it. The findings appear in the job summary,
+in the Security tab of a public repository and next to the changed lines of a
+pull request. The action only reports until you set `fail-on: high` or another
+severity. It lists what the scan could not check. That fails the job when
+nothing could be checked at all, or when you set `fail-on-incomplete: true`.
 
 ## What it checks
 
